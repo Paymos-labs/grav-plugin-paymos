@@ -1,0 +1,12 @@
+<form method="post" action="{{ checkout_route|e('html_attr') }}" class="paymos-checkout-form">
+    {{ nonce_field('paymos-checkout', 'paymos-nonce')|raw }}
+    <input type="hidden" name="amount" value="{{ amount|e('html_attr') }}" />
+    <input type="hidden" name="currency" value="{{ currency|e('html_attr') }}" />
+    {% if description %}
+    <input type="hidden" name="description" value="{{ description|e('html_attr') }}" />
+    {% endif %}
+    {% if order_id %}
+    <input type="hidden" name="order_id" value="{{ order_id|e('html_attr') }}" />
+    {% endif %}
+    <button type="submit" class="{{ css_class|e('html_attr') }}">{{ label|e }}</button>
+</form>

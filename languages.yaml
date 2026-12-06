@@ -1,0 +1,18 @@
+en:
+  PLUGIN_PAYMOS:
+    ENVIRONMENT: Environment
+    ENVIRONMENT_HELP: Use Sandbox while testing your checkout and webhook flow, then switch to Production.
+    API_KEY: Paymos API Key
+    API_KEY_HELP: Project API key from the Paymos Merchant Dashboard (stored server-side, never exposed to browsers).
+    WEBHOOK_SECRET: Webhook Signing Secret
+    WEBHOOK_SECRET_HELP: Secret used to verify HMAC-SHA256 X-Webhook-Signature headers on incoming webhooks.
+    WEBHOOK_ROUTE: Webhook Endpoint Route
+    WEBHOOK_ROUTE_HELP: Public POST route that receives Paymos webhook notifications (default /paymos/webhook).
+    CHECKOUT_ROUTE: Checkout Endpoint Route
+    CHECKOUT_ROUTE_HELP: POST route that creates a hosted Paymos invoice and redirects visitors to checkout (default /paymos/checkout).
+    DEFAULT_CURRENCY: Default Fiat Currency
+    SUCCESS_URL: Default Success URL
+    SUCCESS_URL_HELP: Optional absolute URL to redirect visitors after a completed payment.
+    CANCEL_URL: Default Cancel URL
+    CANCEL_URL_HELP: Optional absolute URL to redirect visitors if they cancel checkout.
+    TIMEOUT_SECONDS: HTTP Timeout (seconds)

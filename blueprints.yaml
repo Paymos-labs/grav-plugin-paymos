@@ -1,0 +1,112 @@
+name: Paymos Stablecoin Payments
+slug: paymos
+type: plugin
+version: 1.0.0
+description: Accept non-custodial USDT, USDC, USD1, DAI, and XAUT stablecoin payments in Grav via Paymos checkout buttons, form actions, and verified webhooks.
+icon: credit-card
+author:
+  name: Paymos Labs
+  email: support@paymos.io
+  url: https://paymos.io
+homepage: https://github.com/Paymos-labs/grav-plugin-paymos
+docs: https://paymos.io/docs/overview
+keywords: payment, stablecoin, usdt, usdc, crypto, checkout, webhook, paymos
+bugs: https://github.com/Paymos-labs/grav-plugin-paymos/issues
+license: MIT
+compatibility:
+  grav: ['1.7', '2.0']
+dependencies:
+  - { name: grav, version: '>=1.7.0' }
+
+form:
+  validation: strict
+  fields:
+    enabled:
+      type: toggle
+      label: PLUGIN_ADMIN.PLUGIN_STATUS
+      highlight: 1
+      default: 0
+      options:
+        1: PLUGIN_ADMIN.ENABLED
+        0: PLUGIN_ADMIN.DISABLED
+      validate:
+        type: bool
+
+    environment:
+      type: select
+      label: PLUGIN_PAYMOS.ENVIRONMENT
+      help: PLUGIN_PAYMOS.ENVIRONMENT_HELP
+      default: sandbox
+      options:
+        sandbox: Sandbox (testing)
+        production: Production (live)
+      validate:
+        type: string
+
+    api_key:
+      type: password
+      label: PLUGIN_PAYMOS.API_KEY
+      help: PLUGIN_PAYMOS.API_KEY_HELP
+      default: ''
+      validate:
+        type: string
+
+    webhook_secret:
+      type: password
+      label: PLUGIN_PAYMOS.WEBHOOK_SECRET
+      help: PLUGIN_PAYMOS.WEBHOOK_SECRET_HELP
+      default: ''
+      validate:
+        type: string
+
+    webhook_route:
+      type: text
+      label: PLUGIN_PAYMOS.WEBHOOK_ROUTE
+      help: PLUGIN_PAYMOS.WEBHOOK_ROUTE_HELP
+      default: /paymos/webhook
+      validate:
+        type: string
+
+    checkout_route:
+      type: text
+      label: PLUGIN_PAYMOS.CHECKOUT_ROUTE
+      help: PLUGIN_PAYMOS.CHECKOUT_ROUTE_HELP
+      default: /paymos/checkout
+      validate:
+        type: string
+
+    default_currency:
+      type: select
+      label: PLUGIN_PAYMOS.DEFAULT_CURRENCY
+      default: USD
+      options:
+        USD: USD
+        EUR: EUR
+        GBP: GBP
+      validate:
+        type: string
+
+    success_url:
+      type: text
+      label: PLUGIN_PAYMOS.SUCCESS_URL
+      help: PLUGIN_PAYMOS.SUCCESS_URL_HELP
+      default: ''
+      validate:
+        type: string
+
+    cancel_url:
+      type: text
+      label: PLUGIN_PAYMOS.CANCEL_URL
+      help: PLUGIN_PAYMOS.CANCEL_URL_HELP
+      default: ''
+      validate:
+        type: string
+
+    timeout_seconds:
+      type: number
+      label: PLUGIN_PAYMOS.TIMEOUT_SECONDS
+      default: 15
+      validate:
+        type: int
+        min: 5
+        max: 60

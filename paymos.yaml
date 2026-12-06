@@ -1,0 +1,10 @@
+enabled: true
+environment: sandbox
+api_key: ''
+webhook_secret: ''
+webhook_route: /paymos/webhook
+checkout_route: /paymos/checkout
+default_currency: USD
+success_url: ''
+cancel_url: ''
+timeout_seconds: 15
