@@ -1,8 +1,8 @@
-name: Paymos Stablecoin Payments
+name: Paymos Crypto Payments
 slug: paymos
 type: plugin
-version: 1.0.0
-description: Accept non-custodial USDT, USDC, USD1, DAI, and XAUT stablecoin payments in Grav via Paymos checkout buttons, form actions, and verified webhooks.
+version: 1.0.1
+description: Accept stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT in Grav via Paymos hosted checkout buttons, form actions, and HMAC-SHA256 verified webhooks.
 icon: credit-card
 author:
   name: Paymos Labs
@@ -10,7 +10,7 @@ author:
   url: https://paymos.io
 homepage: https://github.com/Paymos-labs/grav-plugin-paymos
 docs: https://paymos.io/docs/overview
-keywords: payment, stablecoin, usdt, usdc, crypto, checkout, webhook, paymos
+keywords: payment, stablecoin, usdt, usdc, xaut, crypto, checkout, webhook, paymos
 bugs: https://github.com/Paymos-labs/grav-plugin-paymos/issues
 license: MIT
 compatibility:
@@ -32,21 +32,26 @@ form:
       validate:
         type: bool
 
-    environment:
-      type: select
-      label: PLUGIN_PAYMOS.ENVIRONMENT
-      help: PLUGIN_PAYMOS.ENVIRONMENT_HELP
-      default: sandbox
-      options:
-        sandbox: Sandbox (testing)
-        production: Production (live)
-      validate:
-        type: string
-
     api_key:
       type: password
       label: PLUGIN_PAYMOS.API_KEY
       help: PLUGIN_PAYMOS.API_KEY_HELP
+      default: ''
+      validate:
+        type: string
+
+    api_secret:
+      type: password
+      label: PLUGIN_PAYMOS.API_SECRET
+      help: PLUGIN_PAYMOS.API_SECRET_HELP
+      default: ''
+      validate:
+        type: string
+
+    project_id:
+      type: text
+      label: PLUGIN_PAYMOS.PROJECT_ID
+      help: PLUGIN_PAYMOS.PROJECT_ID_HELP
       default: ''
       validate:
         type: string
@@ -83,22 +88,6 @@ form:
         USD: USD
         EUR: EUR
         GBP: GBP
-      validate:
-        type: string
-
-    success_url:
-      type: text
-      label: PLUGIN_PAYMOS.SUCCESS_URL
-      help: PLUGIN_PAYMOS.SUCCESS_URL_HELP
-      default: ''
-      validate:
-        type: string
-
-    cancel_url:
-      type: text
-      label: PLUGIN_PAYMOS.CANCEL_URL
-      help: PLUGIN_PAYMOS.CANCEL_URL_HELP
-      default: ''
       validate:
         type: string
 

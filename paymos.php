@@ -15,7 +15,7 @@ require_once __DIR__ . '/classes/PaymosClient.php';
 require_once __DIR__ . '/classes/WebhookVerifier.php';
 
 /**
- * Paymos Stablecoin Payments plugin for Grav 1.7 and 2.0.
+ * Paymos Crypto Payments plugin for Grav 1.7 and 2.0.
  */
 class PaymosPlugin extends Plugin
 {
@@ -62,7 +62,7 @@ class PaymosPlugin extends Plugin
      */
     public function renderPayButton(
         string $amount,
-        string $label = 'Pay with Stablecoins',
+        string $label = 'Pay with Paymos',
         array $options = []
     ): string {
         $currency = strtoupper(trim((string) ($options['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD'))));
@@ -113,25 +113,32 @@ class PaymosPlugin extends Plugin
         $amountField = (string) ($params['amount_field'] ?? 'amount');
         $amount = (string) ($params['amount'] ?? ($data[$amountField] ?? ''));
         $currency = (string) ($params['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD'));
-        $description = (string) ($params['description'] ?? ($data['description'] ?? 'Grav Order'));
+        $description = trim((string) ($params['description'] ?? ($data['description'] ?? '')));
         $orderId = (string) ($params['order_id'] ?? ($data['order_id'] ?? ('grav-' . bin2hex(random_bytes(8)))));
         $emailField = (string) ($params['email_field'] ?? 'email');
-        $customerEmail = isset($data[$emailField]) && is_string($data[$emailField]) ? trim($data[$emailField]) : '';
+        $clientId = isset($data[$emailField]) && is_string($data[$emailField]) ? trim($data[$emailField]) : '';
+
+        $invoiceParams = [
+            'amount' => $amount,
+            'currency' => $currency,
+            'external_order_id' => $orderId,
+        ];
+        if ($clientId !== '') {
+            $invoiceParams['client_id'] = $clientId;
+        }
+        if ($description !== '') {
+            $invoiceParams['products'] = [[
+                'title' => function_exists('mb_substr') ? mb_substr($description, 0, 200) : substr($description, 0, 200),
+                'quantity' => 1,
+                'unit_amount' => $amount,
+            ]];
+        }
 
         try {
-            $invoice = $this->buildClient()->createInvoice([
-                'amount' => $amount,
-                'currency' => $currency,
-                'externalOrderId' => $orderId,
-                'description' => $description,
-                'customerEmail' => $customerEmail,
-                'successUrl' => (string) ($params['success_url'] ?? $this->config->get('plugins.paymos.success_url', '')),
-                'cancelUrl' => (string) ($params['cancel_url'] ?? $this->config->get('plugins.paymos.cancel_url', '')),
-            ]);
-
-            $checkoutUrl = (string) ($invoice['checkoutUrl'] ?? $invoice['paymentUrl'] ?? $invoice['url'] ?? '');
+            $invoice = $this->buildClient()->createInvoice($invoiceParams);
+            $checkoutUrl = (string) ($invoice['payment_url'] ?? $invoice['paymentUrl'] ?? '');
             if (!PaymosClient::isValidHttpUrl($checkoutUrl)) {
-                throw new \RuntimeException('Paymos did not return a valid checkout URL.');
+                throw new \RuntimeException('Paymos did not return a valid payment_url.');
             }
 
             $this->grav->redirect($checkoutUrl, 303);
@@ -160,22 +167,29 @@ class PaymosPlugin extends Plugin
 
         $amount = trim((string) ($_POST['amount'] ?? ''));
         $currency = strtoupper(trim((string) ($_POST['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD'))));
-        $description = mb_substr(trim((string) ($_POST['description'] ?? 'Order payment')), 0, 200);
-        $orderId = mb_substr(trim((string) ($_POST['order_id'] ?? ('grav-' . bin2hex(random_bytes(8))))), 0, 100);
+        $rawDesc = trim((string) ($_POST['description'] ?? ''));
+        $description = function_exists('mb_substr') ? mb_substr($rawDesc, 0, 200) : substr($rawDesc, 0, 200);
+        $rawOrderId = trim((string) ($_POST['order_id'] ?? ('grav-' . bin2hex(random_bytes(8)))));
+        $orderId = function_exists('mb_substr') ? mb_substr($rawOrderId, 0, 128) : substr($rawOrderId, 0, 128);
+
+        $invoiceParams = [
+            'amount' => $amount,
+            'currency' => $currency,
+            'external_order_id' => $orderId,
+        ];
+        if ($description !== '') {
+            $invoiceParams['products'] = [[
+                'title' => $description,
+                'quantity' => 1,
+                'unit_amount' => $amount,
+            ]];
+        }
 
         try {
-            $invoice = $this->buildClient()->createInvoice([
-                'amount' => $amount,
-                'currency' => $currency,
-                'externalOrderId' => $orderId,
-                'description' => $description,
-                'successUrl' => (string) $this->config->get('plugins.paymos.success_url', ''),
-                'cancelUrl' => (string) $this->config->get('plugins.paymos.cancel_url', ''),
-            ]);
-
-            $checkoutUrl = (string) ($invoice['checkoutUrl'] ?? $invoice['paymentUrl'] ?? $invoice['url'] ?? '');
+            $invoice = $this->buildClient()->createInvoice($invoiceParams);
+            $checkoutUrl = (string) ($invoice['payment_url'] ?? $invoice['paymentUrl'] ?? '');
             if (!PaymosClient::isValidHttpUrl($checkoutUrl)) {
-                $this->sendJson(502, ['error' => 'Invalid checkout URL received']);
+                $this->sendJson(502, ['error' => 'Invalid payment URL received']);
                 return;
             }
 
@@ -207,8 +221,8 @@ class PaymosPlugin extends Plugin
 
         $this->grav->fireEvent('onPaymosWebhookVerified', new Event([
             'payload' => $payload,
-            'eventType' => (string) ($payload['eventType'] ?? $payload['type'] ?? ''),
-            'eventId' => (string) ($payload['eventId'] ?? $payload['id'] ?? ''),
+            'eventType' => (string) ($payload['event_type'] ?? $payload['eventType'] ?? ''),
+            'eventId' => (string) ($payload['event_id'] ?? $payload['eventId'] ?? ''),
         ]));
 
         $this->sendJson(200, ['received' => true]);
@@ -218,7 +232,8 @@ class PaymosPlugin extends Plugin
     {
         return new PaymosClient(
             (string) $this->config->get('plugins.paymos.api_key', ''),
-            (string) $this->config->get('plugins.paymos.environment', 'sandbox'),
+            (string) $this->config->get('plugins.paymos.api_secret', ''),
+            (string) $this->config->get('plugins.paymos.project_id', ''),
             (int) $this->config->get('plugins.paymos.timeout_seconds', 15)
         );
     }

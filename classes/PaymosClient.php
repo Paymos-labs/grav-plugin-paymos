@@ -7,14 +7,25 @@ namespace Grav\Plugin\Paymos;
 use RuntimeException;
 
 /**
- * Minimal HTTP client for the Paymos Merchant API.
+ * Minimal HTTP client for the Paymos Merchant API (https://api.paymos.io).
+ *
+ * Uses canonical Paymos HMAC-SHA256 request signing:
+ *   Authorization: HMAC-SHA256 {api_key}:{base64_hmac_sha256}
+ *   X-Request-Timestamp: {unix_seconds}
+ * Sandbox and Production share https://api.paymos.io and are selected by credentials (pk_test_* vs pk_live_*).
  */
 final class PaymosClient
 {
-    public const PRODUCTION_BASE_URL = 'https://api.paymos.io';
-    public const SANDBOX_BASE_URL = 'https://sandbox-api.paymos.io';
+    public const DEFAULT_BASE_URL = 'https://api.paymos.io';
+
+    public const SUPPORTED_NETWORKS = [
+        'TRC20', 'ERC20', 'BEP20', 'POLYGON', 'ARBITRUM',
+        'OPTIMISM', 'BASE', 'TON', 'AVAX', 'SOL', 'NEAR', 'SUI', 'PLASMA',
+    ];
 
     private string $apiKey;
+    private string $apiSecret;
+    private string $projectId;
     private string $baseUrl;
     private int $timeoutSeconds;
     /** @var callable|null */
@@ -25,21 +36,20 @@ final class PaymosClient
      */
     public function __construct(
         string $apiKey,
-        string $environment = 'sandbox',
+        string $apiSecret,
+        string $projectId,
         int $timeoutSeconds = 15,
         ?callable $transport = null,
         ?string $baseUrlOverride = null
     ) {
         $this->apiKey = trim($apiKey);
+        $this->apiSecret = trim($apiSecret);
+        $this->projectId = trim($projectId);
         $this->timeoutSeconds = max(5, min(60, $timeoutSeconds));
         $this->transport = $transport;
-        if ($baseUrlOverride !== null && $baseUrlOverride !== '') {
-            $this->baseUrl = rtrim($baseUrlOverride, '/');
-        } else {
-            $this->baseUrl = $environment === 'production'
-                ? self::PRODUCTION_BASE_URL
-                : self::SANDBOX_BASE_URL;
-        }
+        $this->baseUrl = ($baseUrlOverride !== null && trim($baseUrlOverride) !== '')
+            ? rtrim(trim($baseUrlOverride), '/')
+            : self::DEFAULT_BASE_URL;
     }
 
     public function getBaseUrl(): string
@@ -47,20 +57,45 @@ final class PaymosClient
         return $this->baseUrl;
     }
 
+    public static function stringToSign(
+        string $timestamp,
+        string $method,
+        string $path,
+        string $query = '',
+        string $body = ''
+    ): string {
+        $bodyHash = $body === '' ? '' : hash('sha256', $body);
+        return $timestamp . "\n" . strtoupper($method) . "\n" . $path . "\n" . $query . "\n" . $bodyHash;
+    }
+
+    public static function authorizationHeader(
+        string $apiKey,
+        string $apiSecret,
+        string $timestamp,
+        string $method,
+        string $path,
+        string $query = '',
+        string $body = ''
+    ): string {
+        $stringToSign = self::stringToSign($timestamp, $method, $path, $query, $body);
+        $signature = base64_encode(hash_hmac('sha256', $stringToSign, $apiSecret, true));
+        return "HMAC-SHA256 {$apiKey}:{$signature}";
+    }
+
     /**
-     * Create a hosted Paymos checkout invoice.
+     * Create a hosted Paymos checkout invoice via POST /v1/invoices.
      *
      * @param array<string, mixed> $params
      * @return array<string, mixed>
      */
     public function createInvoice(array $params): array
     {
-        if ($this->apiKey === '') {
-            throw new RuntimeException('Paymos API key is not configured.');
+        if ($this->apiKey === '' || $this->apiSecret === '' || $this->projectId === '') {
+            throw new RuntimeException('Paymos apiKey, apiSecret, and projectId must be configured.');
         }
 
-        $amount = (string) ($params['amount'] ?? '');
-        if (!preg_match('/^\d+(\.\d{1,8})?$/', $amount) || (float) $amount <= 0) {
+        $amount = trim((string) ($params['amount'] ?? ''));
+        if (!preg_match('/^\d+(\.\d{1,18})?$/', $amount) || (float) $amount <= 0) {
             throw new RuntimeException('Invoice amount must be a positive decimal string.');
         }
 
@@ -69,44 +104,62 @@ final class PaymosClient
             throw new RuntimeException('Invalid currency code.');
         }
 
+        $externalOrderId = trim((string) ($params['external_order_id'] ?? $params['externalOrderId'] ?? ''));
+        if ($externalOrderId === '' || strlen($externalOrderId) > 128) {
+            throw new RuntimeException('external_order_id is required (1-128 chars).');
+        }
+
         $payload = [
+            'project_id' => $this->projectId,
             'amount' => $amount,
             'currency' => $currency,
+            'external_order_id' => $externalOrderId,
         ];
 
-        foreach (['externalOrderId', 'description', 'successUrl', 'cancelUrl', 'customerEmail'] as $field) {
-            if (isset($params[$field]) && is_string($params[$field]) && trim($params[$field]) !== '') {
-                $val = trim($params[$field]);
-                if (($field === 'successUrl' || $field === 'cancelUrl') && !self::isValidHttpUrl($val)) {
-                    throw new RuntimeException("Invalid {$field}: must be an http(s) URL.");
-                }
-                $payload[$field] = $val;
+        if (isset($params['network']) && is_string($params['network']) && trim($params['network']) !== '') {
+            $net = strtoupper(trim($params['network']));
+            if (!in_array($net, self::SUPPORTED_NETWORKS, true)) {
+                throw new RuntimeException("Unsupported Paymos network: {$net}");
             }
+            $payload['network'] = $net;
         }
 
-        if (isset($params['metadata']) && is_array($params['metadata'])) {
-            $payload['metadata'] = $params['metadata'];
+        if (isset($params['client_id']) && is_string($params['client_id']) && trim($params['client_id']) !== '') {
+            $cid = trim($params['client_id']);
+            $payload['client_id'] = function_exists('mb_substr') ? mb_substr($cid, 0, 200) : substr($cid, 0, 200);
         }
 
-        return $this->request('POST', '/api/v1/invoices', $payload);
+        if (isset($params['customer_fee_percent']) && is_numeric($params['customer_fee_percent'])) {
+            $feePct = (int) $params['customer_fee_percent'];
+            if ($feePct < 0 || $feePct > 100) {
+                throw new RuntimeException('customer_fee_percent must be between 0 and 100.');
+            }
+            $payload['customer_fee_percent'] = $feePct;
+        }
+
+        if (isset($params['products']) && is_array($params['products']) && $params['products'] !== []) {
+            $payload['products'] = array_values($params['products']);
+        }
+
+        return $this->request('POST', '/v1/invoices', $payload);
     }
 
     /**
-     * Fetch an invoice by ID.
+     * Fetch an invoice by ID via GET /v1/invoices/{id}.
      *
      * @return array<string, mixed>
      */
     public function getInvoice(string $invoiceId): array
     {
-        if ($this->apiKey === '') {
-            throw new RuntimeException('Paymos API key is not configured.');
+        if ($this->apiKey === '' || $this->apiSecret === '') {
+            throw new RuntimeException('Paymos apiKey and apiSecret must be configured.');
         }
         $clean = trim($invoiceId);
         if (!preg_match('/^[a-zA-Z0-9_-]{4,128}$/', $clean)) {
             throw new RuntimeException('Invalid invoice ID format.');
         }
 
-        return $this->request('GET', '/api/v1/invoices/' . rawurlencode($clean), null);
+        return $this->request('GET', '/v1/invoices/' . rawurlencode($clean), null);
     }
 
     public static function isValidHttpUrl(string $url): bool
@@ -123,23 +176,27 @@ final class PaymosClient
      * @param array<string, mixed>|null $payload
      * @return array<string, mixed>
      */
-    private function request(string $method, string $path, ?array $payload): array
+    private function request(string $method, string $path, ?array $payload, string $query = ''): array
     {
-        $url = $this->baseUrl . $path;
-        $body = $payload !== null ? json_encode($payload, JSON_THROW_ON_ERROR) : null;
+        $url = $this->baseUrl . $path . $query;
+        $body = $payload !== null ? json_encode($payload, JSON_THROW_ON_ERROR) : '';
+        $timestamp = (string) time();
+        $authHeader = self::authorizationHeader($this->apiKey, $this->apiSecret, $timestamp, $method, $path, $query, $body);
+
         $headers = [
-            'X-Api-Key: ' . $this->apiKey,
+            'Authorization: ' . $authHeader,
+            'X-Request-Timestamp: ' . $timestamp,
             'Accept: application/json',
-            'User-Agent: grav-plugin-paymos/1.0.0',
+            'User-Agent: paymos-grav/1.0.1',
         ];
-        if ($body !== null) {
+        if ($body !== '') {
             $headers[] = 'Content-Type: application/json';
         }
 
         if ($this->transport !== null) {
-            $res = ($this->transport)($method, $url, $headers, $body);
+            $res = ($this->transport)($method, $url, $headers, $body === '' ? null : $body);
         } else {
-            $res = $this->curlRequest($method, $url, $headers, $body);
+            $res = $this->curlRequest($method, $url, $headers, $body === '' ? null : $body);
         }
 
         $status = (int) ($res['status'] ?? 0);
@@ -169,36 +226,32 @@ final class PaymosClient
         if (!function_exists('curl_init')) {
             throw new RuntimeException('PHP cURL extension is required by grav-plugin-paymos.');
         }
-
         $ch = curl_init($url);
         if ($ch === false) {
             throw new RuntimeException('Failed to initialize cURL.');
         }
-
-        curl_setopt_array($ch, [
+        $opts = [
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_TIMEOUT => $this->timeoutSeconds,
             CURLOPT_CONNECTTIMEOUT => min(10, $this->timeoutSeconds),
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS | CURLPROTO_HTTP,
             CURLOPT_FOLLOWLOCATION => false,
-        ]);
-
+        ];
         if ($body !== null) {
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+            $opts[CURLOPT_POSTFIELDS] = $body;
         }
-
-        $responseBody = curl_exec($ch);
-        $curlError = curl_error($ch);
-        $statusCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_setopt_array($ch, $opts);
+        $response = curl_exec($ch);
+        $err = curl_error($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         curl_close($ch);
 
-        if ($responseBody === false) {
-            throw new RuntimeException('Paymos network error: ' . $curlError);
+        if ($response === false) {
+            throw new RuntimeException('Paymos HTTP transport error: ' . $err);
         }
 
-        return ['status' => $statusCode, 'body' => (string) $responseBody];
+        return ['status' => $status, 'body' => (string) $response];
     }
 }
