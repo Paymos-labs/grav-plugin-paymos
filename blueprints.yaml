@@ -1,7 +1,7 @@
 name: Paymos Crypto Payments
 slug: paymos
 type: plugin
-version: 1.0.1
+version: 1.0.2
 description: Accept stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT in Grav via Paymos hosted checkout buttons, form actions, and HMAC-SHA256 verified webhooks.
 icon: credit-card
 author:
@@ -17,6 +17,7 @@ compatibility:
   grav: ['1.7', '2.0']
 dependencies:
   - { name: grav, version: '>=1.7.0' }
+  - { name: php, version: '>=7.4.0' }
 
 form:
   validation: strict

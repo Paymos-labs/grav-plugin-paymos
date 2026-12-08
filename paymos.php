@@ -6,6 +6,7 @@ namespace Grav\Plugin;
 
 use Grav\Common\Plugin;
 use Grav\Common\Utils;
+use Grav\Plugin\Paymos\CheckoutSigner;
 use Grav\Plugin\Paymos\PaymosClient;
 use Grav\Plugin\Paymos\WebhookVerifier;
 use RocketTheme\Toolbox\Event\Event;
@@ -13,6 +14,7 @@ use Twig\TwigFunction;
 
 require_once __DIR__ . '/classes/PaymosClient.php';
 require_once __DIR__ . '/classes/WebhookVerifier.php';
+require_once __DIR__ . '/classes/CheckoutSigner.php';
 
 /**
  * Paymos Crypto Payments plugin for Grav 1.7 and 2.0.
@@ -56,7 +58,7 @@ class PaymosPlugin extends Plugin
     }
 
     /**
-     * Render a CSRF-protected Paymos payment button form for a fixed amount.
+     * Render a CSRF-protected and HMAC-SHA256 signed Paymos payment button form.
      *
      * @param array<string, mixed> $options
      */
@@ -65,16 +67,39 @@ class PaymosPlugin extends Plugin
         string $label = 'Pay with Paymos',
         array $options = []
     ): string {
+        $cleanAmount = trim($amount);
         $currency = strtoupper(trim((string) ($options['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD'))));
+        $network = strtoupper(trim((string) ($options['network'] ?? '')));
+        if (!PaymosClient::isCryptoCurrency($currency)) {
+            $network = '';
+        }
+        $description = self::truncateUtf8(trim((string) ($options['description'] ?? '')), 200);
+        $orderId = self::truncateUtf8(trim((string) ($options['order_id'] ?? '')), 128);
         $checkoutRoute = $this->normalizeRoute((string) $this->config->get('plugins.paymos.checkout_route', '/paymos/checkout'));
+
+        $apiSecret = trim((string) $this->config->get('plugins.paymos.api_secret', ''));
+        $signature = '';
+        if ($apiSecret !== '') {
+            $signature = CheckoutSigner::sign([
+                'amount' => $cleanAmount,
+                'currency' => $currency,
+                'order_id' => $orderId,
+                'network' => $network,
+                'description' => $description,
+            ], $apiSecret);
+        } else {
+            $this->grav['log']->warning('Paymos pay button rendered without api_secret configured; checkout submissions will fail closed.');
+        }
 
         return $this->grav['twig']->processTemplate('partials/paymos-button.html.twig', [
             'checkout_route' => $checkoutRoute,
-            'amount' => $amount,
+            'amount' => $cleanAmount,
             'currency' => $currency,
+            'network' => $network,
             'label' => $label,
-            'description' => (string) ($options['description'] ?? ''),
-            'order_id' => (string) ($options['order_id'] ?? ''),
+            'description' => $description,
+            'order_id' => $orderId,
+            'paymos_sig' => $signature,
             'css_class' => (string) ($options['class'] ?? 'paymos-pay-btn'),
         ]);
     }
@@ -97,6 +122,31 @@ class PaymosPlugin extends Plugin
     }
 
     /**
+     * Extract submitted values from a Grav Form object across both Grav 1.7
+     * (Data object with toArray()) and Grav 2.0 (plain array).
+     *
+     * @param mixed $form
+     * @return array<string, mixed>
+     */
+    public static function extractFormData($form): array
+    {
+        if (!is_object($form) || !method_exists($form, 'value')) {
+            return [];
+        }
+
+        $values = $form->value();
+        if (is_array($values)) {
+            return $values;
+        }
+        if (is_object($values) && method_exists($values, 'toArray')) {
+            $converted = $values->toArray();
+            return is_array($converted) ? $converted : [];
+        }
+
+        return [];
+    }
+
+    /**
      * Handle Grav Form `paymos_checkout` process action.
      */
     public function onFormProcessed(Event $event): void
@@ -108,14 +158,22 @@ class PaymosPlugin extends Plugin
 
         $form = $event['form'];
         $params = is_array($event['params'] ?? null) ? $event['params'] : [];
-        $data = $form->value()->toArray();
+        $data = self::extractFormData($form);
 
-        $amountField = (string) ($params['amount_field'] ?? 'amount');
-        $amount = (string) ($params['amount'] ?? ($data[$amountField] ?? ''));
-        $currency = (string) ($params['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD'));
-        $description = trim((string) ($params['description'] ?? ($data['description'] ?? '')));
-        $orderId = (string) ($params['order_id'] ?? ($data['order_id'] ?? ('grav-' . bin2hex(random_bytes(8)))));
-        $emailField = (string) ($params['email_field'] ?? 'email');
+        $amountField = self::scalarToString($params['amount_field'] ?? 'amount');
+        if ($amountField === '') {
+            $amountField = 'amount';
+        }
+        $amount = trim(self::scalarToString($params['amount'] ?? ($data[$amountField] ?? '')));
+        $currency = strtoupper(trim(self::scalarToString($params['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD'))));
+        $network = strtoupper(trim(self::scalarToString($params['network'] ?? '')));
+        $description = self::truncateUtf8(trim(self::scalarToString($params['description'] ?? ($data['description'] ?? ''))), 200);
+        $rawOrderId = trim(self::scalarToString($params['order_id'] ?? ($data['order_id'] ?? '')));
+        $orderId = $rawOrderId !== '' ? self::truncateUtf8($rawOrderId, 128) : ('grav-' . bin2hex(random_bytes(8)));
+        $emailField = self::scalarToString($params['email_field'] ?? 'email');
+        if ($emailField === '') {
+            $emailField = 'email';
+        }
         $clientId = isset($data[$emailField]) && is_string($data[$emailField]) ? trim($data[$emailField]) : '';
 
         $invoiceParams = [
@@ -123,12 +181,15 @@ class PaymosPlugin extends Plugin
             'currency' => $currency,
             'external_order_id' => $orderId,
         ];
+        if (PaymosClient::isCryptoCurrency($currency) && $network !== '') {
+            $invoiceParams['network'] = $network;
+        }
         if ($clientId !== '') {
             $invoiceParams['client_id'] = $clientId;
         }
         if ($description !== '') {
             $invoiceParams['products'] = [[
-                'title' => function_exists('mb_substr') ? mb_substr($description, 0, 200) : substr($description, 0, 200),
+                'title' => $description,
                 'quantity' => 1,
                 'unit_amount' => $amount,
             ]];
@@ -137,8 +198,8 @@ class PaymosPlugin extends Plugin
         try {
             $invoice = $this->buildClient()->createInvoice($invoiceParams);
             $checkoutUrl = (string) ($invoice['payment_url'] ?? $invoice['paymentUrl'] ?? '');
-            if (!PaymosClient::isValidHttpUrl($checkoutUrl)) {
-                throw new \RuntimeException('Paymos did not return a valid payment_url.');
+            if (!PaymosClient::isValidHttpsUrl($checkoutUrl)) {
+                throw new \RuntimeException('Paymos did not return a valid HTTPS payment_url.');
             }
 
             $this->grav->redirect($checkoutUrl, 303);
@@ -159,24 +220,66 @@ class PaymosPlugin extends Plugin
             return;
         }
 
-        $nonce = (string) ($_POST['paymos-nonce'] ?? '');
+        $nonce = isset($_POST['paymos-nonce']) && is_string($_POST['paymos-nonce']) ? $_POST['paymos-nonce'] : '';
         if (!Utils::verifyNonce($nonce, 'paymos-checkout')) {
             $this->sendJson(403, ['error' => 'Invalid security token']);
             return;
         }
 
-        $amount = trim((string) ($_POST['amount'] ?? ''));
-        $currency = strtoupper(trim((string) ($_POST['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD'))));
-        $rawDesc = trim((string) ($_POST['description'] ?? ''));
-        $description = function_exists('mb_substr') ? mb_substr($rawDesc, 0, 200) : substr($rawDesc, 0, 200);
-        $rawOrderId = trim((string) ($_POST['order_id'] ?? ('grav-' . bin2hex(random_bytes(8)))));
-        $orderId = function_exists('mb_substr') ? mb_substr($rawOrderId, 0, 128) : substr($rawOrderId, 0, 128);
+        $postedAmount = isset($_POST['amount']) && is_string($_POST['amount']) ? $_POST['amount'] : '';
+        $postedCurrency = isset($_POST['currency']) && is_string($_POST['currency']) ? $_POST['currency'] : '';
+        $postedNetwork = isset($_POST['network']) && is_string($_POST['network']) ? $_POST['network'] : '';
+        $postedDescription = isset($_POST['description']) && is_string($_POST['description']) ? $_POST['description'] : '';
+        $postedOrderId = isset($_POST['order_id']) && is_string($_POST['order_id']) ? $_POST['order_id'] : '';
+        $postedSignature = isset($_POST['paymos_sig']) && is_string($_POST['paymos_sig']) ? $_POST['paymos_sig'] : '';
+
+        $apiSecret = trim((string) $this->config->get('plugins.paymos.api_secret', ''));
+        $signedFields = [
+            'amount' => $postedAmount,
+            'currency' => $postedCurrency,
+            'order_id' => $postedOrderId,
+            'network' => $postedNetwork,
+            'description' => $postedDescription,
+        ];
+
+        if ($apiSecret === '' || !CheckoutSigner::verify($signedFields, $postedSignature, $apiSecret)) {
+            $this->grav['log']->warning('Paymos checkout rejected: missing or invalid HMAC signature.');
+            $this->sendJson(403, ['error' => 'Invalid checkout signature']);
+            return;
+        }
+
+        $amount = trim($postedAmount);
+        if (!PaymosClient::isValidAmount($amount)) {
+            $this->sendJson(400, ['error' => 'Invalid payment amount']);
+            return;
+        }
+
+        $currency = strtoupper(trim($postedCurrency));
+        if (!PaymosClient::isSupportedCurrency($currency)) {
+            $this->sendJson(400, ['error' => 'Unsupported currency']);
+            return;
+        }
+
+        $description = self::truncateUtf8(trim($postedDescription), 200);
+        $rawOrderId = trim($postedOrderId);
+        $orderId = $rawOrderId !== '' ? self::truncateUtf8($rawOrderId, 128) : ('grav-' . bin2hex(random_bytes(8)));
 
         $invoiceParams = [
             'amount' => $amount,
             'currency' => $currency,
             'external_order_id' => $orderId,
         ];
+
+        // Omit network for fiat invoices; allow validated network only for supported crypto assets.
+        if (PaymosClient::isCryptoCurrency($currency) && trim($postedNetwork) !== '') {
+            $cleanNetwork = strtoupper(trim($postedNetwork));
+            if (!in_array($cleanNetwork, PaymosClient::SUPPORTED_NETWORKS, true)) {
+                $this->sendJson(400, ['error' => 'Unsupported network']);
+                return;
+            }
+            $invoiceParams['network'] = $cleanNetwork;
+        }
+
         if ($description !== '') {
             $invoiceParams['products'] = [[
                 'title' => $description,
@@ -188,7 +291,7 @@ class PaymosPlugin extends Plugin
         try {
             $invoice = $this->buildClient()->createInvoice($invoiceParams);
             $checkoutUrl = (string) ($invoice['payment_url'] ?? $invoice['paymentUrl'] ?? '');
-            if (!PaymosClient::isValidHttpUrl($checkoutUrl)) {
+            if (!PaymosClient::isValidHttpsUrl($checkoutUrl)) {
                 $this->sendJson(502, ['error' => 'Invalid payment URL received']);
                 return;
             }
@@ -208,8 +311,10 @@ class PaymosPlugin extends Plugin
         }
 
         $secret = (string) $this->config->get('plugins.paymos.webhook_secret', '');
-        $rawBody = (string) file_get_contents('php://input');
-        $signature = (string) ($_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] ?? '');
+        $rawBody = $this->readRequestBody();
+        $signature = isset($_SERVER['HTTP_X_WEBHOOK_SIGNATURE']) && is_string($_SERVER['HTTP_X_WEBHOOK_SIGNATURE'])
+            ? $_SERVER['HTTP_X_WEBHOOK_SIGNATURE']
+            : '';
 
         try {
             $payload = WebhookVerifier::constructEvent($rawBody, $signature, $secret);
@@ -228,7 +333,7 @@ class PaymosPlugin extends Plugin
         $this->sendJson(200, ['received' => true]);
     }
 
-    private function buildClient(): PaymosClient
+    protected function buildClient(): PaymosClient
     {
         return new PaymosClient(
             (string) $this->config->get('plugins.paymos.api_key', ''),
@@ -236,6 +341,26 @@ class PaymosPlugin extends Plugin
             (string) $this->config->get('plugins.paymos.project_id', ''),
             (int) $this->config->get('plugins.paymos.timeout_seconds', 15)
         );
+    }
+
+    protected function readRequestBody(): string
+    {
+        return (string) file_get_contents('php://input');
+    }
+
+    /**
+     * Convert a scalar value (string, int, float) to string; returns empty string for non-scalars.
+     *
+     * @param mixed $value
+     */
+    private static function scalarToString($value): string
+    {
+        return (is_string($value) || is_int($value) || is_float($value)) ? (string) $value : '';
+    }
+
+    private static function truncateUtf8(string $value, int $maxLength): string
+    {
+        return function_exists('mb_substr') ? mb_substr($value, 0, $maxLength, 'UTF-8') : substr($value, 0, $maxLength);
     }
 
     private function normalizeRoute(string $route): string
@@ -247,7 +372,7 @@ class PaymosPlugin extends Plugin
     /**
      * @param array<string, mixed> $body
      */
-    private function sendJson(int $status, array $body): void
+    protected function sendJson(int $status, array $body): void
     {
         http_response_code($status);
         header('Content-Type: application/json; charset=utf-8');

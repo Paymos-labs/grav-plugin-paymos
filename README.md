@@ -1,12 +1,13 @@
 # Paymos Crypto Payments for Grav
 
-Accept 4 stablecoins (**USDT, USDC, USD1, DAI**) and **gold-backed XAUT** across **13 mainnet networks** for deposits (11 networks for withdrawals; NEAR and Sui are deposit-only) directly in **Grav 1.7 and Grav 2.0**.
+Accept 4 stablecoins (**USDT, USDC, USD1, DAI**) and **gold-backed XAUT** across **13 mainnet networks** for deposits (11 networks for withdrawals; NEAR and Sui are deposit-only) directly in **Grav 1.7 and Grav 2.0** (PHP `>= 7.4.0`).
 
 ## Features
 
 - **Canonical Paymos HMAC-SHA256 API client**: Signs every `POST /v1/invoices` and `GET /v1/invoices/{id}` request against `https://api.paymos.io` with `X-Request-Timestamp` and `Authorization: HMAC-SHA256 {api_key}:{base64}`. Sandbox (`pk_test_*`) and Production (`pk_live_*`) use the same endpoint and API contract.
-- **CSRF-protected Twig payment button (`paymos_button`)**: Embed a one-click checkout button in any Twig template or page.
-- **Grav Forms integration (`paymos_checkout` action)**: Trigger hosted Paymos checkout directly after a Grav Form submission.
+- **Tamper-protected Twig payment button (`paymos_button`)**: Embed a one-click checkout button in any Twig template or page. Each button is protected by both a Grav CSRF nonce and a server-side HMAC-SHA256 signature (`paymos_sig`) over `amount`, `currency`, `order_id`, `network`, and `description`, verified in constant time (`hash_equals`) before invoice creation.
+- **Grav Forms integration (`paymos_checkout` action)**: Trigger hosted Paymos checkout directly after a Grav Form submission across both Grav 1.7 and Grav 2.0.
+- **Strict validation and HTTPS-only redirects**: Enforces Paymos's canonical currency allowlist (5 supported crypto assets + 45 fiat currencies), strict decimal amount validation, automatic omission of `network` on fiat invoices, and `https://`-only `payment_url` redirects.
 - **Verified webhook endpoint (`/paymos/webhook`)**: Validates `X-Webhook-Signature` (`t=<unix>,v1=<hex>`) using constant-time HMAC-SHA256 with dual-secret rotation and replay protection, then dispatches the `onPaymosWebhookVerified` Grav event.
 
 ## Installation
@@ -45,6 +46,8 @@ timeout_seconds: 15
 }) }}
 ```
 
+For crypto-denominated buttons, you may also pass an optional `network` (for example `TRC20`, `ERC20`, `BASE`, `SOL`, `TON`). `network` is omitted automatically for fiat currencies.
+
 ### 2. Grav Form Action
 
 ```yaml
@@ -74,9 +77,32 @@ public static function getSubscribedEvents(): array
 
 public function onPaymosWebhookVerified(\RocketTheme\Toolbox\Event\Event $event): void
 {
-    $eventType = $event['eventType'];
-    $payload = $event['payload'];
-    // Fulfill order when $eventType === 'invoice.paid'
+    $eventType = (string) $event['eventType'];
+    $eventId   = (string) $event['eventId'];
+    $payload   = (array) $event['payload'];
+
+    // 1. Deduplicate deliveries on event_id (webhooks are at-least-once).
+    if ($eventId === '' || $this->hasProcessedWebhookEvent($eventId)) {
+        return;
+    }
+
+    if ($eventType !== 'invoice.paid' && $eventType !== 'invoice.paid_over') {
+        return;
+    }
+
+    $data            = (array) ($payload['data'] ?? []);
+    $order           = (array) ($data['order'] ?? []);
+    $externalOrderId = (string) ($order['external_id'] ?? $data['external_order_id'] ?? '');
+    $settledAmount   = (string) ($order['amount'] ?? '');
+    $settledCurrency = strtoupper((string) ($order['currency'] ?? ''));
+    $isTest          = (bool) ($data['is_test'] ?? false);
+
+    // 2. Always look up your own stored order record by external_order_id and verify:
+    //    - $settledAmount matches your expected order amount
+    //    - $settledCurrency matches your expected order currency
+    //    - $isTest matches your expected environment (false in Production)
+    //    - the order has not already been fulfilled
+    //    Then fulfill the order and persist $eventId as processed.
 }
 ```
 

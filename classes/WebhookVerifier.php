@@ -45,6 +45,10 @@ final class WebhookVerifier
         int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
         ?int $now = null
     ): bool {
+        if ($toleranceSeconds < 0) {
+            return false;
+        }
+
         $secret = trim($secret);
         $signatureHeader = trim($signatureHeader);
         if ($secret === '' || $signatureHeader === '') {
@@ -52,6 +56,7 @@ final class WebhookVerifier
         }
 
         $timestamp = null;
+        $timestampCount = 0;
         $signatures = [];
 
         foreach (explode(',', $signatureHeader) as $part) {
@@ -61,19 +66,24 @@ final class WebhookVerifier
             }
             $key = trim($kv[0]);
             $val = trim($kv[1]);
-            if ($key === 't' && ctype_digit($val)) {
-                $timestamp = (int) $val;
-            } elseif ($key === 'v1' && preg_match('/^[a-fA-F0-9]{64}$/', $val)) {
+            if ($key === 't') {
+                $timestampCount++;
+                if (ctype_digit($val)) {
+                    $timestamp = (int) $val;
+                } else {
+                    return false;
+                }
+            } elseif ($key === 'v1' && preg_match('/\A[a-fA-F0-9]{64}\z/', $val)) {
                 $signatures[] = strtolower($val);
             }
         }
 
-        if ($timestamp === null || $signatures === []) {
+        if ($timestampCount !== 1 || $timestamp === null || $signatures === []) {
             return false;
         }
 
         $currentTime = $now ?? time();
-        if ($toleranceSeconds > 0 && abs($currentTime - $timestamp) > $toleranceSeconds) {
+        if (abs($currentTime - $timestamp) > $toleranceSeconds) {
             return false;
         }
 

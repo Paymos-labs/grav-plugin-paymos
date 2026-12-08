@@ -2,11 +2,15 @@
     {{ nonce_field('paymos-checkout', 'paymos-nonce')|raw }}
     <input type="hidden" name="amount" value="{{ amount|e('html_attr') }}" />
     <input type="hidden" name="currency" value="{{ currency|e('html_attr') }}" />
-    {% if description %}
+    {% if network != '' %}
+    <input type="hidden" name="network" value="{{ network|e('html_attr') }}" />
+    {% endif %}
+    {% if description != '' %}
     <input type="hidden" name="description" value="{{ description|e('html_attr') }}" />
     {% endif %}
-    {% if order_id %}
+    {% if order_id != '' %}
     <input type="hidden" name="order_id" value="{{ order_id|e('html_attr') }}" />
     {% endif %}
+    <input type="hidden" name="paymos_sig" value="{{ paymos_sig|e('html_attr') }}" />
     <button type="submit" class="{{ css_class|e('html_attr') }}">{{ label|e }}</button>
 </form>

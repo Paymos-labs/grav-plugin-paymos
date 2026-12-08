@@ -16,11 +16,33 @@ use RuntimeException;
  */
 final class PaymosClient
 {
+    public const PLUGIN_VERSION = '1.0.2';
+
     public const DEFAULT_BASE_URL = 'https://api.paymos.io';
 
     public const SUPPORTED_NETWORKS = [
         'TRC20', 'ERC20', 'BEP20', 'POLYGON', 'ARBITRUM',
         'OPTIMISM', 'BASE', 'TON', 'AVAX', 'SOL', 'NEAR', 'SUI', 'PLASMA',
+    ];
+
+    /**
+     * Paymos supported crypto assets (4 stablecoins + gold-backed XAUT).
+     */
+    public const SUPPORTED_CRYPTO_CURRENCIES = [
+        'USDT', 'USDC', 'USD1', 'DAI', 'XAUT',
+    ];
+
+    /**
+     * Paymos supported fiat currencies (45 ISO-4217 codes matching Paymos Merchant API).
+     */
+    public const SUPPORTED_FIAT_CURRENCIES = [
+        'USD', 'EUR', 'GBP', 'CHF', 'CAD', 'AUD', 'NZD', 'JPY',
+        'PLN', 'CZK', 'DKK', 'SEK', 'NOK', 'HUF',
+        'RUB', 'UAH', 'GEL',
+        'CNY', 'HKD', 'KRW', 'INR', 'IDR', 'MYR', 'PHP', 'THB', 'VND', 'PKR', 'SGD',
+        'BRL', 'MXN', 'ARS', 'CLP',
+        'TRY', 'AED', 'ILS', 'NGN', 'ZAR',
+        'BDT', 'BHD', 'BMD', 'KWD', 'LKR', 'MMK', 'SAR', 'TWD',
     ];
 
     private string $apiKey;
@@ -42,19 +64,54 @@ final class PaymosClient
         ?callable $transport = null,
         ?string $baseUrlOverride = null
     ) {
+        if (preg_match('/[\r\n\0]/', $apiKey) === 1) {
+            throw new RuntimeException('Paymos apiKey contains invalid control characters.');
+        }
+
         $this->apiKey = trim($apiKey);
         $this->apiSecret = trim($apiSecret);
         $this->projectId = trim($projectId);
         $this->timeoutSeconds = max(5, min(60, $timeoutSeconds));
         $this->transport = $transport;
-        $this->baseUrl = ($baseUrlOverride !== null && trim($baseUrlOverride) !== '')
-            ? rtrim(trim($baseUrlOverride), '/')
+        $this->baseUrl = ($baseUrlOverride !== null && $baseUrlOverride !== '')
+            ? self::validateBaseUrl($baseUrlOverride)
             : self::DEFAULT_BASE_URL;
     }
 
     public function getBaseUrl(): string
     {
         return $this->baseUrl;
+    }
+
+    public static function isCryptoCurrency(string $currency): bool
+    {
+        return in_array(strtoupper(trim($currency)), self::SUPPORTED_CRYPTO_CURRENCIES, true);
+    }
+
+    public static function isFiatCurrency(string $currency): bool
+    {
+        return in_array(strtoupper(trim($currency)), self::SUPPORTED_FIAT_CURRENCIES, true);
+    }
+
+    public static function isSupportedCurrency(string $currency): bool
+    {
+        return self::isCryptoCurrency($currency) || self::isFiatCurrency($currency);
+    }
+
+    /**
+     * Validate a strictly positive finite decimal amount (1..20 integer digits, 0..18 fractional digits).
+     */
+    public static function isValidAmount(string $amount): bool
+    {
+        $trimmed = trim($amount);
+        if (!preg_match('/\A\d{1,20}(?:\.\d{1,18})?\z/', $trimmed)) {
+            return false;
+        }
+        if (!preg_match('/[1-9]/', $trimmed)) {
+            return false;
+        }
+        $asFloat = (float) $trimmed;
+        return is_finite($asFloat) && $asFloat > 0.0;
     }
 
     public static function stringToSign(
@@ -77,6 +134,10 @@ final class PaymosClient
         string $query = '',
         string $body = ''
     ): string {
+        if (preg_match('/[\r\n\0]/', $apiKey) === 1) {
+            throw new RuntimeException('Paymos apiKey contains invalid control characters.');
+        }
+
         $stringToSign = self::stringToSign($timestamp, $method, $path, $query, $body);
         $signature = base64_encode(hash_hmac('sha256', $stringToSign, $apiSecret, true));
         return "HMAC-SHA256 {$apiKey}:{$signature}";
@@ -95,17 +156,18 @@ final class PaymosClient
         }
 
         $amount = trim((string) ($params['amount'] ?? ''));
-        if (!preg_match('/^\d+(\.\d{1,18})?$/', $amount) || (float) $amount <= 0) {
-            throw new RuntimeException('Invoice amount must be a positive decimal string.');
+        if (!self::isValidAmount($amount)) {
+            throw new RuntimeException('Invoice amount must be a positive decimal string (1-20 integer digits, 0-18 fractional digits).');
         }
 
         $currency = strtoupper(trim((string) ($params['currency'] ?? 'USD')));
-        if (!preg_match('/^[A-Z0-9]{2,10}$/', $currency)) {
-            throw new RuntimeException('Invalid currency code.');
+        if (!self::isSupportedCurrency($currency)) {
+            throw new RuntimeException("Unsupported currency: {$currency}");
         }
 
         $externalOrderId = trim((string) ($params['external_order_id'] ?? $params['externalOrderId'] ?? ''));
-        if ($externalOrderId === '' || strlen($externalOrderId) > 128) {
+        $orderIdLen = function_exists('mb_strlen') ? mb_strlen($externalOrderId, 'UTF-8') : strlen($externalOrderId);
+        if ($externalOrderId === '' || $orderIdLen > 128) {
             throw new RuntimeException('external_order_id is required (1-128 chars).');
         }
 
@@ -116,7 +178,12 @@ final class PaymosClient
             'external_order_id' => $externalOrderId,
         ];
 
-        if (isset($params['network']) && is_string($params['network']) && trim($params['network']) !== '') {
+        // Fiat invoices never include a blockchain network; only crypto invoices may lock to one.
+        if (self::isCryptoCurrency($currency)
+            && isset($params['network'])
+            && is_string($params['network'])
+            && trim($params['network']) !== ''
+        ) {
             $net = strtoupper(trim($params['network']));
             if (!in_array($net, self::SUPPORTED_NETWORKS, true)) {
                 throw new RuntimeException("Unsupported Paymos network: {$net}");
@@ -126,7 +193,7 @@ final class PaymosClient
 
         if (isset($params['client_id']) && is_string($params['client_id']) && trim($params['client_id']) !== '') {
             $cid = trim($params['client_id']);
-            $payload['client_id'] = function_exists('mb_substr') ? mb_substr($cid, 0, 200) : substr($cid, 0, 200);
+            $payload['client_id'] = function_exists('mb_substr') ? mb_substr($cid, 0, 200, 'UTF-8') : substr($cid, 0, 200);
         }
 
         if (isset($params['customer_fee_percent']) && is_numeric($params['customer_fee_percent'])) {
@@ -155,21 +222,87 @@ final class PaymosClient
             throw new RuntimeException('Paymos apiKey and apiSecret must be configured.');
         }
         $clean = trim($invoiceId);
-        if (!preg_match('/^[a-zA-Z0-9_-]{4,128}$/', $clean)) {
+        if (!preg_match('/\A[a-zA-Z0-9_-]{4,128}\z/', $clean)) {
             throw new RuntimeException('Invalid invoice ID format.');
         }
 
         return $this->request('GET', '/v1/invoices/' . rawurlencode($clean), null);
     }
 
-    public static function isValidHttpUrl(string $url): bool
+    /**
+     * Validate that a URL uses strictly https:// with a non-empty host,
+     * no embedded credentials, and no control characters or whitespace.
+     */
+    public static function isValidHttpsUrl(string $url): bool
     {
+        if ($url === '' || preg_match('/[\x00-\x1F\x7F\s]/', $url) === 1) {
+            return false;
+        }
+
         $parsed = parse_url($url);
         if (!is_array($parsed)) {
             return false;
         }
+
         $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
-        return ($scheme === 'https' || $scheme === 'http') && !empty($parsed['host']);
+        $host = (string) ($parsed['host'] ?? '');
+        if ($scheme !== 'https' || $host === '') {
+            return false;
+        }
+
+        if (isset($parsed['user']) || isset($parsed['pass'])) {
+            return false;
+        }
+
+        return filter_var($url, FILTER_VALIDATE_URL) !== false;
+    }
+
+    /**
+     * Validate a base URL override: strictly HTTPS, valid public FQDN, no query/fragment,
+     * rejecting cleartext http://, raw IP literals, localhost, and internal hostnames (SSRF guard).
+     */
+    public static function validateBaseUrl(string $url): string
+    {
+        if (preg_match('/[\x00-\x1F\x7F]/', $url) === 1) {
+            throw new RuntimeException('Paymos base_url must not contain control characters.');
+        }
+
+        $trimmed = rtrim(trim($url), '/');
+        if (!self::isValidHttpsUrl($trimmed)) {
+            throw new RuntimeException('Paymos base_url must be a valid https:// URL.');
+        }
+
+        $parsed = parse_url($trimmed);
+        if (!is_array($parsed) || isset($parsed['query']) || isset($parsed['fragment'])) {
+            throw new RuntimeException('Paymos base_url must not contain a query string or fragment.');
+        }
+
+        $host = strtolower(rtrim((string) ($parsed['host'] ?? ''), '.'));
+        $bareHost = trim($host, '[]');
+
+        // Reject IP literals (IPv4/IPv6 including loopback, private, link-local, metadata ranges)
+        if (filter_var($bareHost, FILTER_VALIDATE_IP) !== false) {
+            throw new RuntimeException('Paymos base_url must use a public hostname, not an IP address.');
+        }
+
+        // Reject single-label hosts, numeric/octal/hex IP encodings, and reserved local/internal suffixes
+        if (!preg_match('/\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\z/', $bareHost)) {
+            throw new RuntimeException('Paymos base_url must use a valid public domain name.');
+        }
+
+        $blockedSuffixes = ['.localhost', '.local', '.internal', '.localdomain', '.home.arpa'];
+        foreach ($blockedSuffixes as $suffix) {
+            $suffixLen = strlen($suffix);
+            if (strlen($bareHost) >= $suffixLen && substr($bareHost, -$suffixLen) === $suffix) {
+                throw new RuntimeException('Paymos base_url cannot target local or internal hosts.');
+            }
+        }
+
+        if ($bareHost === 'localhost' || $bareHost === 'metadata.google.internal') {
+            throw new RuntimeException('Paymos base_url cannot target local or internal hosts.');
+        }
+
+        return $trimmed;
     }
 
     /**
@@ -187,7 +320,7 @@ final class PaymosClient
             'Authorization: ' . $authHeader,
             'X-Request-Timestamp: ' . $timestamp,
             'Accept: application/json',
-            'User-Agent: paymos-grav/1.0.1',
+            'User-Agent: paymos-grav/' . self::PLUGIN_VERSION,
         ];
         if ($body !== '') {
             $headers[] = 'Content-Type: application/json';
@@ -236,9 +369,15 @@ final class PaymosClient
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_TIMEOUT => $this->timeoutSeconds,
             CURLOPT_CONNECTTIMEOUT => min(10, $this->timeoutSeconds),
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS | CURLPROTO_HTTP,
             CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
         ];
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            $opts[CURLOPT_PROTOCOLS_STR] = 'https';
+        } else {
+            $opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+        }
         if ($body !== null) {
             $opts[CURLOPT_POSTFIELDS] = $body;
         }
