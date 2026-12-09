@@ -21,6 +21,9 @@ require_once __DIR__ . '/classes/CheckoutSigner.php';
  */
 class PaymosPlugin extends Plugin
 {
+    public const PROBLEM_CONTENT_TYPE = 'application/problem+json; charset=utf-8';
+    public const PROBLEM_TYPE_PREFIX = 'https://paymos.io/docs/errors/codes#';
+
     public static function getSubscribedEvents(): array
     {
         return [
@@ -99,7 +102,7 @@ class PaymosPlugin extends Plugin
                     'description' => $description,
                 ], $apiSecret);
             } catch (\JsonException $e) {
-                $this->grav['log']->warning('Paymos pay button could not be signed due to invalid UTF-8 input: ' . $e->getMessage());
+                $this->logWarning('Paymos pay button could not be signed due to invalid UTF-8 input: ', $e);
                 return '';
             }
         } else {
@@ -219,7 +222,7 @@ class PaymosPlugin extends Plugin
 
             $this->grav->redirect($checkoutUrl, 303);
         } catch (\Throwable $e) {
-            $this->grav['log']->error('Paymos checkout form error: ' . $e->getMessage());
+            $this->logError('Paymos checkout form error: ', $e);
             $this->grav->fireEvent('onFormValidationError', new Event([
                 'form' => $form,
                 'message' => 'Unable to start Paymos checkout. Please try again later.',
@@ -231,13 +234,13 @@ class PaymosPlugin extends Plugin
     private function handleCheckoutRequest(): void
     {
         if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'POST') {
-            $this->sendJson(405, ['error' => 'Method not allowed']);
+            $this->sendProblem(405, 'method_not_allowed', 'Only POST requests are allowed.', ['Allow' => 'POST']);
             return;
         }
 
         $nonce = isset($_POST['paymos-nonce']) && is_string($_POST['paymos-nonce']) ? $_POST['paymos-nonce'] : '';
         if (!Utils::verifyNonce($nonce, 'paymos-checkout')) {
-            $this->sendJson(403, ['error' => 'Invalid security token']);
+            $this->sendProblem(403, 'invalid_security_token', 'Invalid security token.');
             return;
         }
 
@@ -259,19 +262,19 @@ class PaymosPlugin extends Plugin
 
         if ($apiSecret === '' || !CheckoutSigner::verify($signedFields, $postedSignature, $apiSecret)) {
             $this->grav['log']->warning('Paymos checkout rejected: missing or invalid HMAC signature.');
-            $this->sendJson(403, ['error' => 'Invalid checkout signature']);
+            $this->sendProblem(403, 'invalid_checkout_signature', 'Invalid checkout signature.');
             return;
         }
 
         $amount = trim($postedAmount);
         if (!PaymosClient::isValidAmount($amount)) {
-            $this->sendJson(400, ['error' => 'Invalid payment amount']);
+            $this->sendProblem(400, 'requested_amount_invalid', 'Invalid payment amount.');
             return;
         }
 
         $currency = strtoupper(trim($postedCurrency));
         if (!PaymosClient::isSupportedCurrency($currency)) {
-            $this->sendJson(400, ['error' => 'Unsupported currency']);
+            $this->sendProblem(400, 'unsupported_currency', 'Unsupported currency.');
             return;
         }
 
@@ -289,7 +292,7 @@ class PaymosPlugin extends Plugin
         if (PaymosClient::isCryptoCurrency($currency) && trim($postedNetwork) !== '') {
             $cleanNetwork = strtoupper(trim($postedNetwork));
             if (!in_array($cleanNetwork, PaymosClient::SUPPORTED_NETWORKS, true)) {
-                $this->sendJson(400, ['error' => 'Unsupported network']);
+                $this->sendProblem(400, 'unsupported_network', 'Unsupported network.');
                 return;
             }
             $invoiceParams['network'] = $cleanNetwork;
@@ -307,21 +310,21 @@ class PaymosPlugin extends Plugin
             $invoice = $this->buildClient()->createInvoice($invoiceParams);
             $checkoutUrl = (string) ($invoice['payment_url'] ?? $invoice['paymentUrl'] ?? '');
             if (!PaymosClient::isValidHttpsUrl($checkoutUrl)) {
-                $this->sendJson(502, ['error' => 'Invalid payment URL received']);
+                $this->sendProblem(502, 'invalid_payment_url', 'Invalid payment URL received from Paymos.');
                 return;
             }
 
             $this->grav->redirect($checkoutUrl, 303);
         } catch (\Throwable $e) {
-            $this->grav['log']->error('Paymos checkout error: ' . $e->getMessage());
-            $this->sendJson(400, ['error' => 'Could not create Paymos invoice']);
+            $this->logError('Paymos checkout error: ', $e);
+            $this->sendProblem(400, 'invoice_creation_failed', 'Could not create Paymos invoice.');
         }
     }
 
     private function handleWebhookRequest(): void
     {
         if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'POST') {
-            $this->sendJson(405, ['error' => 'Method not allowed']);
+            $this->sendProblem(405, 'method_not_allowed', 'Only POST requests are allowed.', ['Allow' => 'POST']);
             return;
         }
 
@@ -334,8 +337,8 @@ class PaymosPlugin extends Plugin
         try {
             $payload = WebhookVerifier::constructEvent($rawBody, $signature, $secret);
         } catch (\Throwable $e) {
-            $this->grav['log']->warning('Paymos webhook rejected: ' . $e->getMessage());
-            $this->sendJson(401, ['error' => 'Invalid webhook signature']);
+            $this->logWarning('Paymos webhook rejected: ', $e);
+            $this->sendProblem(401, 'webhook_signature_invalid', 'Invalid webhook signature.');
             return;
         }
 
@@ -391,14 +394,152 @@ class PaymosPlugin extends Plugin
     }
 
     /**
+     * Redact API keys, webhook secrets, and HMAC tokens before writing server logs.
+     */
+    public static function redactSecrets(string $message): string
+    {
+        $redacted = preg_replace('/\b(?:pk|sk|rk)_(?:live|test)_[A-Za-z0-9_-]+/', '[REDACTED_KEY]', $message);
+        $message = is_string($redacted) ? $redacted : $message;
+
+        $redacted = preg_replace('/\bwhsec_[A-Za-z0-9_-]+/', '[REDACTED_SECRET]', $message);
+        $message = is_string($redacted) ? $redacted : $message;
+
+        $redacted = preg_replace('/\bHMAC-SHA256\s+\S+/i', 'HMAC-SHA256 [REDACTED]', $message);
+        $message = is_string($redacted) ? $redacted : $message;
+
+        $redacted = preg_replace(
+            '/\b(api[_-]?secret|webhook[_-]?secret|x-webhook-signature|secret|token|password)\s*([:=])\s*([^\s,;}"\']+)/i',
+            '$1$2[REDACTED]',
+            $message
+        );
+
+        return is_string($redacted) ? $redacted : $message;
+    }
+
+    private function logError(string $prefix, \Throwable $e): void
+    {
+        $logger = $this->grav['log'];
+        $logger->error($prefix . self::redactSecrets($e->getMessage()));
+    }
+
+    private function logWarning(string $prefix, \Throwable $e): void
+    {
+        $logger = $this->grav['log'];
+        $logger->warning($prefix . self::redactSecrets($e->getMessage()));
+    }
+
+    private static function httpStatusTitle(int $status): string
+    {
+        switch ($status) {
+            case 400:
+                return 'Bad Request';
+            case 401:
+                return 'Unauthorized';
+            case 403:
+                return 'Forbidden';
+            case 404:
+                return 'Not Found';
+            case 405:
+                return 'Method Not Allowed';
+            case 409:
+                return 'Conflict';
+            case 413:
+                return 'Payload Too Large';
+            case 415:
+                return 'Unsupported Media Type';
+            case 422:
+                return 'Unprocessable Content';
+            case 429:
+                return 'Too Many Requests';
+            case 500:
+                return 'Internal Server Error';
+            case 502:
+                return 'Bad Gateway';
+            case 503:
+                return 'Service Unavailable';
+            case 504:
+                return 'Gateway Timeout';
+            default:
+                return $status >= 500 ? 'Internal Server Error' : 'Bad Request';
+        }
+    }
+
+    /**
+     * Send a canonical Paymos RFC 9457 Problem Details HTTP error response.
+     *
+     * Every $detail string passed to this helper MUST be a static, caller-safe
+     * description; raw exception messages, stack traces, and configuration state
+     * are never echoed over HTTP.
+     *
+     * @param array<string, string> $extraHeaders
+     */
+    protected function sendProblem(int $status, string $code, string $detail, array $extraHeaders = []): void
+    {
+        $headers = [
+            'Content-Type' => self::PROBLEM_CONTENT_TYPE,
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'no-store',
+        ];
+
+        foreach ($extraHeaders as $name => $value) {
+            $cleanName = trim((string) $name);
+            $cleanValue = trim((string) $value);
+            if ($cleanName === '' || preg_match('/[\r\n\0]/', $cleanName) === 1 || preg_match('/[\r\n\0]/', $cleanValue) === 1) {
+                continue;
+            }
+            if (strtolower($cleanName) === 'content-type') {
+                continue;
+            }
+            $headers[$cleanName] = $cleanValue;
+        }
+
+        $this->emitJsonResponse($status, $headers, [
+            'type' => self::PROBLEM_TYPE_PREFIX . $code,
+            'title' => self::httpStatusTitle($status),
+            'status' => $status,
+            'detail' => $detail,
+            'code' => $code,
+        ]);
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @param array<string, string> $extraHeaders
+     */
+    protected function sendJson(int $status, array $body, array $extraHeaders = []): void
+    {
+        $headers = [
+            'Content-Type' => 'application/json; charset=utf-8',
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'no-store',
+        ];
+
+        foreach ($extraHeaders as $name => $value) {
+            $cleanName = trim((string) $name);
+            $cleanValue = trim((string) $value);
+            if ($cleanName === '' || preg_match('/[\r\n\0]/', $cleanName) === 1 || preg_match('/[\r\n\0]/', $cleanValue) === 1) {
+                continue;
+            }
+            $headers[$cleanName] = $cleanValue;
+        }
+
+        $this->emitJsonResponse($status, $headers, $body);
+    }
+
+    /**
+     * Emit an HTTP JSON response with status code and headers.
+     * Extracted for deterministic unit testing without terminating the PHP process.
+     *
+     * @param array<string, string> $headers
      * @param array<string, mixed> $body
      */
-    protected function sendJson(int $status, array $body): void
+    protected function emitJsonResponse(int $status, array $headers, array $body): void
     {
         http_response_code($status);
-        header('Content-Type: application/json; charset=utf-8');
-        header('X-Content-Type-Options: nosniff');
-        echo json_encode($body, JSON_UNESCAPED_SLASHES);
+        foreach ($headers as $name => $value) {
+            header($name . ': ' . $value);
+        }
+        echo (string) json_encode($body, JSON_UNESCAPED_SLASHES);
         exit;
     }
 }

@@ -58,6 +58,69 @@ function assertThrows(callable $fn, string $expectedSubstr, string $name): void
     }
 }
 
+/**
+ * Assert that a captured plugin HTTP response conforms to canonical Paymos RFC 9457 Problem Details.
+ *
+ * @param array{status:int, headers:array<string, string>, body:array<string, mixed>}|null $response
+ * @param array<string, string> $expectedHeaders
+ * @param list<string> $forbiddenSubstrings
+ */
+function assertProblemResponse(
+    ?array $response,
+    int $expectedStatus,
+    string $expectedCode,
+    string $expectedTitle,
+    string $name,
+    array $expectedHeaders = [],
+    array $forbiddenSubstrings = []
+): void {
+    global $passed, $failed;
+
+    if ($response === null) {
+        $failed++;
+        echo "FAIL: {$name} (response is null)\n";
+        return;
+    }
+
+    $status = $response['status'];
+    $headers = $response['headers'];
+    $body = $response['body'];
+
+    $headersOk = ($headers['Content-Type'] ?? '') === PaymosPlugin::PROBLEM_CONTENT_TYPE
+        && ($headers['X-Content-Type-Options'] ?? '') === 'nosniff'
+        && ($headers['Cache-Control'] ?? '') === 'no-store';
+    foreach ($expectedHeaders as $headerName => $headerValue) {
+        if (($headers[$headerName] ?? null) !== $headerValue) {
+            $headersOk = false;
+        }
+    }
+
+    $bodyOk = $status === $expectedStatus
+        && array_keys($body) === ['type', 'title', 'status', 'detail', 'code']
+        && !array_key_exists('error', $body)
+        && $body['type'] === PaymosPlugin::PROBLEM_TYPE_PREFIX . $expectedCode
+        && $body['title'] === $expectedTitle
+        && $body['status'] === $expectedStatus
+        && is_string($body['detail']) && $body['detail'] !== ''
+        && $body['code'] === $expectedCode;
+
+    $serialized = (string) json_encode($body, JSON_UNESCAPED_SLASHES);
+    $leakFree = true;
+    foreach ($forbiddenSubstrings as $forbidden) {
+        if ($forbidden !== '' && stripos($serialized, $forbidden) !== false) {
+            $leakFree = false;
+        }
+    }
+
+    if ($headersOk && $bodyOk && $leakFree) {
+        $passed++;
+        echo "PASS: {$name}\n";
+    } else {
+        $failed++;
+        echo "FAIL: {$name} (status={$status}, headers=" . json_encode($headers) . ", body={$serialized})\n";
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test helpers for PaymosPlugin integration tests (Grav 1.7 + Grav 2.0 mocks)
 // ---------------------------------------------------------------------------
@@ -191,7 +254,7 @@ final class TestablePaymosPlugin extends PaymosPlugin
 {
     /** @var callable */
     private $transport;
-    /** @var array{status:int, body:array<string, mixed>}|null */
+    /** @var array{status:int, headers:array<string, string>, body:array<string, mixed>}|null */
     public ?array $jsonResponse = null;
     public string $rawRequestBody = '';
 
@@ -223,11 +286,12 @@ final class TestablePaymosPlugin extends PaymosPlugin
     }
 
     /**
+     * @param array<string, string> $headers
      * @param array<string, mixed> $body
      */
-    protected function sendJson(int $status, array $body): void
+    protected function emitJsonResponse(int $status, array $headers, array $body): void
     {
-        $this->jsonResponse = ['status' => $status, 'body' => $body];
+        $this->jsonResponse = ['status' => $status, 'headers' => $headers, 'body' => $body];
     }
 }
 
@@ -375,13 +439,13 @@ foreach ($captured['h'] as $hdrLine) {
     if (strStartsWith($hdrLine, 'X-Request-Timestamp: ')) {
         $hasTs = true;
     }
-    if ($hdrLine === 'User-Agent: paymos-grav/1.0.4') {
+    if ($hdrLine === 'User-Agent: paymos-grav/1.0.5') {
         $hasUa = true;
     }
 }
 assertTrue($hasAuth, 'createInvoice sends HMAC-SHA256 Authorization header');
 assertTrue($hasTs, 'createInvoice sends X-Request-Timestamp header');
-assertTrue($hasUa, 'createInvoice sends User-Agent paymos-grav/1.0.4');
+assertTrue($hasUa, 'createInvoice sends User-Agent paymos-grav/1.0.5');
 $sentJson = json_decode((string) $captured['b'], true);
 assertTrue(
     $sentJson['project_id'] === 'prj_grav_1'
@@ -669,11 +733,15 @@ $tamperCalls = 0;
 $_POST['amount'] = '0.01';
 $tPlugin->onPagesInitialized();
 assertTrue(
-    $tamperCalls === 0
-    && $tGrav->redirected === null
-    && $tPlugin->jsonResponse !== null
-    && $tPlugin->jsonResponse['status'] === 403,
-    'tampering amount (49.00 -> 0.01) is rejected with HTTP 403 before API call'
+    $tamperCalls === 0 && $tGrav->redirected === null,
+    'tampering amount (49.00 -> 0.01) stops before API call and redirect'
+);
+assertProblemResponse(
+    $tPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'tampering amount (49.00 -> 0.01) returns RFC 9457 HTTP 403 Problem Details'
 );
 
 // 9c. Tampering currency (USD -> JPY) is rejected BEFORE createInvoice
@@ -685,11 +753,15 @@ $_POST['amount'] = '49.00';
 $_POST['currency'] = 'JPY';
 $tcPlugin->onPagesInitialized();
 assertTrue(
-    $tamperCalls === 0
-    && $tcGrav->redirected === null
-    && $tcPlugin->jsonResponse !== null
-    && $tcPlugin->jsonResponse['status'] === 403,
-    'tampering currency (USD -> JPY) is rejected with HTTP 403 before API call'
+    $tamperCalls === 0 && $tcGrav->redirected === null,
+    'tampering currency (USD -> JPY) stops before API call and redirect'
+);
+assertProblemResponse(
+    $tcPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'tampering currency (USD -> JPY) returns RFC 9457 HTTP 403 Problem Details'
 );
 
 // 9d. Tampering order_id is rejected BEFORE createInvoice
@@ -701,11 +773,15 @@ $_POST['currency'] = 'USD';
 $_POST['order_id'] = 'ORDER-HIJACK';
 $toPlugin->onPagesInitialized();
 assertTrue(
-    $tamperCalls === 0
-    && $toGrav->redirected === null
-    && $toPlugin->jsonResponse !== null
-    && $toPlugin->jsonResponse['status'] === 403,
-    'tampering order_id is rejected with HTTP 403 before API call'
+    $tamperCalls === 0 && $toGrav->redirected === null,
+    'tampering order_id stops before API call and redirect'
+);
+assertProblemResponse(
+    $toPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'tampering order_id returns RFC 9457 HTTP 403 Problem Details'
 );
 
 // 9e. Missing signature is rejected BEFORE createInvoice
@@ -717,11 +793,15 @@ $_POST['order_id'] = 'ORDER-1042';
 unset($_POST['paymos_sig']);
 $msPlugin->onPagesInitialized();
 assertTrue(
-    $tamperCalls === 0
-    && $msGrav->redirected === null
-    && $msPlugin->jsonResponse !== null
-    && $msPlugin->jsonResponse['status'] === 403,
-    'missing paymos_sig is rejected with HTTP 403 before API call'
+    $tamperCalls === 0 && $msGrav->redirected === null,
+    'missing paymos_sig stops before API call and redirect'
+);
+assertProblemResponse(
+    $msPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'missing paymos_sig returns RFC 9457 HTTP 403 Problem Details'
 );
 
 // 9f. Missing server-side api_secret fails closed
@@ -732,11 +812,17 @@ assertTrue(
 $_POST['paymos_sig'] = $btnTwig->lastVars['paymos_sig'];
 $nsPlugin->onPagesInitialized();
 assertTrue(
-    $tamperCalls === 0
-    && $nsGrav->redirected === null
-    && $nsPlugin->jsonResponse !== null
-    && $nsPlugin->jsonResponse['status'] === 403,
-    'missing api_secret fails closed with HTTP 403'
+    $tamperCalls === 0 && $nsGrav->redirected === null,
+    'missing api_secret stops before API call and redirect'
+);
+assertProblemResponse(
+    $nsPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'missing api_secret fails closed with RFC 9457 HTTP 403 Problem Details',
+    [],
+    ['api_secret']
 );
 
 // 9g. Invalid currency is rejected even if signed
@@ -755,11 +841,15 @@ $_POST = [
 ];
 $bcPlugin->onPagesInitialized();
 assertTrue(
-    $badCurrCalls === 0
-    && $bcGrav->redirected === null
-    && $bcPlugin->jsonResponse !== null
-    && $bcPlugin->jsonResponse['status'] === 400,
-    'invalid currency (ZZZ) is rejected with HTTP 400 before API call'
+    $badCurrCalls === 0 && $bcGrav->redirected === null,
+    'invalid currency (ZZZ) stops before API call and redirect'
+);
+assertProblemResponse(
+    $bcPlugin->jsonResponse,
+    400,
+    'unsupported_currency',
+    'Bad Request',
+    'invalid currency (ZZZ) returns RFC 9457 HTTP 400 Problem Details'
 );
 
 // 9h. Non-HTTPS payment_url returned by API is rejected with HTTP 502
@@ -778,10 +868,17 @@ foreach (['http://pay.paymos.io/i/inv_1', 'javascript:alert(1)', '/relative/chec
     ];
     $buPlugin->onPagesInitialized();
     assertTrue(
-        $buGrav->redirected === null
-        && $buPlugin->jsonResponse !== null
-        && $buPlugin->jsonResponse['status'] === 502,
-        "checkout POST rejects non-HTTPS payment_url ({$badUrl}) with HTTP 502"
+        $buGrav->redirected === null,
+        "checkout POST does not redirect to non-HTTPS payment_url ({$badUrl})"
+    );
+    assertProblemResponse(
+        $buPlugin->jsonResponse,
+        502,
+        'invalid_payment_url',
+        'Bad Gateway',
+        "checkout POST rejects non-HTTPS payment_url ({$badUrl}) with RFC 9457 HTTP 502 Problem Details",
+        [],
+        [$badUrl]
     );
 }
 
@@ -819,11 +916,15 @@ $netTamperCalls = 0;
 $_POST['network'] = 'ERC20';
 $ntPlugin->onPagesInitialized();
 assertTrue(
-    $netTamperCalls === 0
-    && $ntGrav->redirected === null
-    && $ntPlugin->jsonResponse !== null
-    && $ntPlugin->jsonResponse['status'] === 403,
-    'tampering network (TRC20 -> ERC20) is rejected with HTTP 403 before API call'
+    $netTamperCalls === 0 && $ntGrav->redirected === null,
+    'tampering network (TRC20 -> ERC20) stops before API call and redirect'
+);
+assertProblemResponse(
+    $ntPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'tampering network (TRC20 -> ERC20) returns RFC 9457 HTTP 403 Problem Details'
 );
 
 // 9j. Button rendered without order_id auto-generates order_id on valid POST, rejects injected order_id
@@ -857,11 +958,15 @@ $injOrderCalls = 0;
 $_POST['order_id'] = 'INJECTED-ORDER';
 $ioPlugin->onPagesInitialized();
 assertTrue(
-    $injOrderCalls === 0
-    && $ioGrav->redirected === null
-    && $ioPlugin->jsonResponse !== null
-    && $ioPlugin->jsonResponse['status'] === 403,
-    'injecting unsigned order_id onto orderless button is rejected with HTTP 403'
+    $injOrderCalls === 0 && $ioGrav->redirected === null,
+    'injecting unsigned order_id stops before API call and redirect'
+);
+assertProblemResponse(
+    $ioPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'injecting unsigned order_id onto orderless button returns RFC 9457 HTTP 403 Problem Details'
 );
 
 // ---------------------------------------------------------------------------
@@ -947,10 +1052,15 @@ foreach (["https://pay.paymos.io/i/inv_1\r\n", "\0https://pay.paymos.io/i/inv_1"
     ];
     $btnCrlf->onPagesInitialized();
     assertTrue(
-        $gravBtnCrlf->redirected === null
-        && $btnCrlf->jsonResponse !== null
-        && $btnCrlf->jsonResponse['status'] === 502,
-        'handleCheckoutRequest rejects leading/trailing CR/LF/NUL in payment_url with HTTP 502'
+        $gravBtnCrlf->redirected === null,
+        'handleCheckoutRequest blocks redirect on leading/trailing CR/LF/NUL in payment_url'
+    );
+    assertProblemResponse(
+        $btnCrlf->jsonResponse,
+        502,
+        'invalid_payment_url',
+        'Bad Gateway',
+        'handleCheckoutRequest rejects leading/trailing CR/LF/NUL in payment_url with RFC 9457 HTTP 502'
     );
 }
 
@@ -979,11 +1089,15 @@ $_POST = [
 ];
 $uPlugin->onPagesInitialized();
 assertTrue(
-    $utf8Calls === 0
-    && $uGrav->redirected === null
-    && $uPlugin->jsonResponse !== null
-    && $uPlugin->jsonResponse['status'] === 403,
-    'handleCheckoutRequest fails closed with HTTP 403 on invalid UTF-8 POST input'
+    $utf8Calls === 0 && $uGrav->redirected === null,
+    'handleCheckoutRequest stops before API call on invalid UTF-8 POST input'
+);
+assertProblemResponse(
+    $uPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'handleCheckoutRequest fails closed with RFC 9457 HTTP 403 on invalid UTF-8 POST input'
 );
 
 // 10d. Array POST params in handleCheckoutRequest() and array form fields in onFormProcessed()
@@ -1001,11 +1115,15 @@ $_POST = [
 ];
 $apPlugin->onPagesInitialized();
 assertTrue(
-    $arrPostCalls === 0
-    && $apGrav->redirected === null
-    && $apPlugin->jsonResponse !== null
-    && $apPlugin->jsonResponse['status'] === 403,
-    'handleCheckoutRequest safely rejects array POST params with HTTP 403'
+    $arrPostCalls === 0 && $apGrav->redirected === null,
+    'handleCheckoutRequest stops before API call on array POST params'
+);
+assertProblemResponse(
+    $apPlugin->jsonResponse,
+    403,
+    'invalid_checkout_signature',
+    'Forbidden',
+    'handleCheckoutRequest safely rejects array POST params with RFC 9457 HTTP 403'
 );
 
 $arrFormCalls = 0;
@@ -1102,33 +1220,68 @@ $liveWhSig = hash_hmac('sha256', $nowTs . '.' . $liveWhBody, 'whsec_e2e_secret')
 $liveWhHeader = 't=' . $nowTs . ',v1=' . str_repeat('0', 64) . ',v1=' . $liveWhSig;
 
 [$whGetPlugin, $whGetGrav] = $makeWebhookRunner('whsec_e2e_secret', 'GET', $liveWhBody, $liveWhHeader);
-assertTrue(
-    $whGetPlugin->jsonResponse !== null && $whGetPlugin->jsonResponse['status'] === 405 && $whGetGrav->events === [],
-    'handleWebhookRequest rejects non-POST with HTTP 405'
+assertTrue($whGetGrav->events === [], 'handleWebhookRequest GET does not dispatch webhook events');
+assertProblemResponse(
+    $whGetPlugin->jsonResponse,
+    405,
+    'method_not_allowed',
+    'Method Not Allowed',
+    'handleWebhookRequest rejects non-POST with RFC 9457 HTTP 405 and Allow: POST',
+    ['Allow' => 'POST']
 );
 
 [$whBadPlugin, $whBadGrav] = $makeWebhookRunner('whsec_e2e_secret', 'POST', $liveWhBody, 't=' . $nowTs . ',v1=' . str_repeat('0', 64));
-assertTrue(
-    $whBadPlugin->jsonResponse !== null && $whBadPlugin->jsonResponse['status'] === 401 && $whBadGrav->events === [],
-    'handleWebhookRequest rejects invalid signature with HTTP 401'
+assertTrue($whBadGrav->events === [], 'handleWebhookRequest invalid signature does not dispatch webhook events');
+assertProblemResponse(
+    $whBadPlugin->jsonResponse,
+    401,
+    'webhook_signature_invalid',
+    'Unauthorized',
+    'handleWebhookRequest rejects invalid signature with RFC 9457 HTTP 401 without exception leakage',
+    [],
+    ['Invalid Paymos webhook signature', 'whsec_e2e_secret']
 );
 
 [$whEmptySecPlugin, $whEmptySecGrav] = $makeWebhookRunner('', 'POST', $liveWhBody, $liveWhHeader);
-assertTrue(
-    $whEmptySecPlugin->jsonResponse !== null && $whEmptySecPlugin->jsonResponse['status'] === 401 && $whEmptySecGrav->events === [],
-    'handleWebhookRequest fails closed with HTTP 401 when webhook_secret is empty'
+assertTrue($whEmptySecGrav->events === [], 'handleWebhookRequest empty webhook_secret does not dispatch webhook events');
+assertProblemResponse(
+    $whEmptySecPlugin->jsonResponse,
+    401,
+    'webhook_signature_invalid',
+    'Unauthorized',
+    'handleWebhookRequest fails closed with RFC 9457 HTTP 401 when webhook_secret is empty',
+    [],
+    ['Invalid Paymos webhook signature', 'webhook_secret']
+);
+
+// Validly signed malformed JSON webhook body also fails closed without leaking exception message
+$badJsonWhBody = '{not-valid-json';
+$badJsonWhSig = hash_hmac('sha256', $nowTs . '.' . $badJsonWhBody, 'whsec_e2e_secret');
+[$whBadJsonPlugin, $whBadJsonGrav] = $makeWebhookRunner('whsec_e2e_secret', 'POST', $badJsonWhBody, 't=' . $nowTs . ',v1=' . $badJsonWhSig);
+assertTrue($whBadJsonGrav->events === [], 'handleWebhookRequest malformed JSON does not dispatch webhook events');
+assertProblemResponse(
+    $whBadJsonPlugin->jsonResponse,
+    401,
+    'webhook_signature_invalid',
+    'Unauthorized',
+    'handleWebhookRequest rejects malformed JSON payload with RFC 9457 HTTP 401 without leaking Json/RuntimeException message',
+    [],
+    ['Invalid Paymos webhook JSON payload', 'not-valid-json']
 );
 
 [$whOkPlugin, $whOkGrav] = $makeWebhookRunner('whsec_e2e_secret', 'POST', $liveWhBody, $liveWhHeader);
 assertTrue(
     $whOkPlugin->jsonResponse !== null
     && $whOkPlugin->jsonResponse['status'] === 200
-    && ($whOkPlugin->jsonResponse['body']['received'] ?? false) === true
+    && ($whOkPlugin->jsonResponse['headers']['Content-Type'] ?? '') === 'application/json; charset=utf-8'
+    && ($whOkPlugin->jsonResponse['headers']['X-Content-Type-Options'] ?? '') === 'nosniff'
+    && ($whOkPlugin->jsonResponse['headers']['Cache-Control'] ?? '') === 'no-store'
+    && $whOkPlugin->jsonResponse['body'] === ['received' => true]
     && count($whOkGrav->events) === 1
     && $whOkGrav->events[0]['name'] === 'onPaymosWebhookVerified'
     && $whOkGrav->events[0]['event']['eventType'] === 'invoice.paid'
     && $whOkGrav->events[0]['event']['eventId'] === 'evt_e2e_1',
-    'handleWebhookRequest verifies dual-v1 signature, dispatches onPaymosWebhookVerified, and returns HTTP 200'
+    'handleWebhookRequest verifies dual-v1 signature, dispatches onPaymosWebhookVerified, and returns HTTP 200 application/json'
 );
 
 // 10i. renderPayButton() handles invalid UTF-8 (returns '' instead of uncaught JsonException) and strips \r/\n line breaks
@@ -1182,16 +1335,151 @@ assertTrue(
     'line-break-normalized pay button verifies and creates Paymos invoice cleanly'
 );
 
+// 10j. Complete RFC 9457 ProblemDetails coverage on checkout endpoint + zero exception leakage + secret log redaction
+
+// Checkout GET -> 405 Method Not Allowed with Allow: POST
+[$coGetPlugin, $coGetGrav] = $makeCheckoutRunner([], fn () => ['status' => 201, 'body' => '{}']);
+$_SERVER['REQUEST_METHOD'] = 'GET';
+$_POST = [];
+$coGetPlugin->onPagesInitialized();
+assertTrue($coGetGrav->redirected === null, 'handleCheckoutRequest GET does not redirect');
+assertProblemResponse(
+    $coGetPlugin->jsonResponse,
+    405,
+    'method_not_allowed',
+    'Method Not Allowed',
+    'handleCheckoutRequest rejects non-POST with RFC 9457 HTTP 405 and Allow: POST',
+    ['Allow' => 'POST']
+);
+
+// Checkout invalid CSRF nonce -> 403 Forbidden (invalid_security_token)
+[$coNoncePlugin, $coNonceGrav] = $makeCheckoutRunner([], fn () => ['status' => 201, 'body' => '{}']);
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = ['paymos-nonce' => 'bad-nonce'];
+$coNoncePlugin->onPagesInitialized();
+assertTrue($coNonceGrav->redirected === null, 'handleCheckoutRequest invalid nonce does not redirect');
+assertProblemResponse(
+    $coNoncePlugin->jsonResponse,
+    403,
+    'invalid_security_token',
+    'Forbidden',
+    'handleCheckoutRequest rejects invalid CSRF nonce with RFC 9457 HTTP 403 Problem Details'
+);
+
+// Checkout invalid amount (0.00 even when signed) -> 400 Bad Request (requested_amount_invalid)
+$badAmtCalls = 0;
+[$coAmtPlugin, $coAmtGrav, $coAmtTwig] = $makeCheckoutRunner([], function () use (&$badAmtCalls): array {
+    $badAmtCalls++;
+    return ['status' => 201, 'body' => '{}'];
+});
+$coAmtPlugin->renderPayButton('0.00', 'Pay', ['currency' => 'USD', 'order_id' => 'ORD-ZERO']);
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = [
+    'paymos-nonce' => Utils::$expectedNonce,
+    'amount' => $coAmtTwig->lastVars['amount'],
+    'currency' => $coAmtTwig->lastVars['currency'],
+    'order_id' => $coAmtTwig->lastVars['order_id'],
+    'paymos_sig' => $coAmtTwig->lastVars['paymos_sig'],
+];
+$coAmtPlugin->onPagesInitialized();
+assertTrue($badAmtCalls === 0 && $coAmtGrav->redirected === null, 'invalid amount (0.00) stops before API call');
+assertProblemResponse(
+    $coAmtPlugin->jsonResponse,
+    400,
+    'requested_amount_invalid',
+    'Bad Request',
+    'handleCheckoutRequest rejects invalid payment amount with RFC 9457 HTTP 400 Problem Details'
+);
+
+// Checkout unsupported crypto network (USDT + DOGE even when signed) -> 400 Bad Request (unsupported_network)
+$badNetCalls = 0;
+[$coNetPlugin, $coNetGrav, $coNetTwig] = $makeCheckoutRunner([], function () use (&$badNetCalls): array {
+    $badNetCalls++;
+    return ['status' => 201, 'body' => '{}'];
+});
+$coNetPlugin->renderPayButton('50.00', 'Pay', ['currency' => 'USDT', 'network' => 'DOGE', 'order_id' => 'ORD-BAD-NET']);
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = [
+    'paymos-nonce' => Utils::$expectedNonce,
+    'amount' => $coNetTwig->lastVars['amount'],
+    'currency' => $coNetTwig->lastVars['currency'],
+    'network' => $coNetTwig->lastVars['network'],
+    'order_id' => $coNetTwig->lastVars['order_id'],
+    'paymos_sig' => $coNetTwig->lastVars['paymos_sig'],
+];
+$coNetPlugin->onPagesInitialized();
+assertTrue($badNetCalls === 0 && $coNetGrav->redirected === null, 'unsupported network (DOGE) stops before API call');
+assertProblemResponse(
+    $coNetPlugin->jsonResponse,
+    400,
+    'unsupported_network',
+    'Bad Request',
+    'handleCheckoutRequest rejects unsupported network with RFC 9457 HTTP 400 Problem Details',
+    [],
+    ['DOGE']
+);
+
+// Checkout upstream exception -> 400 invoice_creation_failed with ZERO exception leakage and redacted server log
+$sensitiveExceptionMsg = 'Upstream failure at /srv/internal/paymos.php with sk_live_SUPERSECRET999 and whsec_HOOKSECRET888 and HMAC-SHA256 pk_live_KEY123:sigvalue==';
+[$coErrPlugin, $coErrGrav, $coErrTwig, $coErrLog] = $makeCheckoutRunner([], function () use ($sensitiveExceptionMsg): array {
+    throw new RuntimeException($sensitiveExceptionMsg);
+});
+$coErrPlugin->renderPayButton('49.00', 'Pay', ['currency' => 'USD', 'order_id' => 'ORD-ERR']);
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = [
+    'paymos-nonce' => Utils::$expectedNonce,
+    'amount' => $coErrTwig->lastVars['amount'],
+    'currency' => $coErrTwig->lastVars['currency'],
+    'order_id' => $coErrTwig->lastVars['order_id'],
+    'paymos_sig' => $coErrTwig->lastVars['paymos_sig'],
+];
+$coErrPlugin->onPagesInitialized();
+assertTrue($coErrGrav->redirected === null, 'handleCheckoutRequest exception does not redirect');
+assertProblemResponse(
+    $coErrPlugin->jsonResponse,
+    400,
+    'invoice_creation_failed',
+    'Bad Request',
+    'handleCheckoutRequest exception returns static RFC 9457 HTTP 400 without leaking exception message or secrets',
+    [],
+    ['/srv/internal/paymos.php', 'sk_live_SUPERSECRET999', 'whsec_HOOKSECRET888', 'pk_live_KEY123', 'Upstream failure']
+);
+$errLogJoined = implode("\n", $coErrLog->messages);
+assertTrue(
+    count($coErrLog->messages) === 1
+    && !strContains($errLogJoined, 'sk_live_SUPERSECRET999')
+    && !strContains($errLogJoined, 'whsec_HOOKSECRET888')
+    && !strContains($errLogJoined, 'pk_live_KEY123:sigvalue==')
+    && strContains($errLogJoined, '[REDACTED_KEY]')
+    && strContains($errLogJoined, '[REDACTED_SECRET]')
+    && strContains($errLogJoined, 'HMAC-SHA256 [REDACTED]'),
+    'handleCheckoutRequest redacts keys, webhook secrets, and HMAC tokens before writing server logs'
+);
+
+// Unit test for PaymosPlugin::redactSecrets()
+$redactedSample = PaymosPlugin::redactSecrets(
+    'keys pk_test_AAA111 sk_live_BBB222 rk_live_CCC333 whsec_DDD444 api_secret=mysecretvalue HMAC-SHA256 pk_live_x:abc=='
+);
+assertTrue(
+    !strContains($redactedSample, 'pk_test_AAA111')
+    && !strContains($redactedSample, 'sk_live_BBB222')
+    && !strContains($redactedSample, 'rk_live_CCC333')
+    && !strContains($redactedSample, 'whsec_DDD444')
+    && !strContains($redactedSample, 'mysecretvalue')
+    && !strContains($redactedSample, 'pk_live_x:abc=='),
+    'PaymosPlugin::redactSecrets scrubs all Paymos key prefixes, webhook secrets, and HMAC tokens'
+);
+
 // ---------------------------------------------------------------------------
 // 11. Verify blueprints.yaml, CHANGELOG.md, .gitattributes & Twig template
 // ---------------------------------------------------------------------------
 $bp = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../blueprints.yaml'));
 assertTrue(
     strContains($bp, 'slug: paymos')
-    && strContains($bp, 'version: 1.0.4')
+    && strContains($bp, 'version: 1.0.5')
     && strContains($bp, "grav: ['1.7', '2.0']")
     && strContains($bp, "{ name: php, version: '>=7.4.0' }"),
-    'blueprints.yaml declares version 1.0.4, Grav 1.7/2.0, and PHP >=7.4.0'
+    'blueprints.yaml declares version 1.0.5, Grav 1.7/2.0, and PHP >=7.4.0'
 );
 
 $tpl = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../templates/partials/paymos-button.html.twig'));
@@ -1207,7 +1495,8 @@ assertTrue(
 
 $cl = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../CHANGELOG.md'));
 assertTrue(
-    strContains($cl, "# v1.0.4\n## 12/09/2026")
+    strContains($cl, "# v1.0.5\n## 12/09/2026")
+    && strContains($cl, "# v1.0.4\n## 12/09/2026")
     && strContains($cl, "# v1.0.3\n## 12/09/2026")
     && strContains($cl, "# v1.0.2\n## 12/08/2026")
     && strContains($cl, "# v1.0.1\n## 12/07/2026")
@@ -1215,7 +1504,7 @@ assertTrue(
     && strContains($cl, '[](#bugfix)')
     && strContains($cl, '[](#improved)')
     && strContains($cl, '[](#new)'),
-    'CHANGELOG.md follows official Grav format for v1.0.3, v1.0.2, v1.0.1, and v1.0.0'
+    'CHANGELOG.md follows official Grav format for v1.0.5 through v1.0.0'
 );
 
 $ga = (string) file_get_contents(__DIR__ . '/../.gitattributes');

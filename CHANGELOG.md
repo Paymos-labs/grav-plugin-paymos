@@ -1,3 +1,10 @@
+# v1.0.5
+## 12/09/2026
+
+1. [](#improved)
+    * Converted all HTTP error responses on `/paymos/checkout` and `/paymos/webhook` to canonical Paymos RFC 9457 Problem Details (`application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `Allow: POST` on `405`) with `{ type, title, status, detail, code }` and static caller-safe messages
+    * Redacted Paymos API keys, webhook secrets, and HMAC tokens before server-side error and warning logging
+
 # v1.0.4
 ## 12/09/2026
 

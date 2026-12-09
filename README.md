@@ -106,6 +106,22 @@ public function onPaymosWebhookVerified(\RocketTheme\Toolbox\Event\Event $event)
 }
 ```
 
+## Error Responses (RFC 9457)
+
+All HTTP error responses from `/paymos/checkout` and `/paymos/webhook` return canonical Paymos **RFC 9457 Problem Details** with `Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `Allow: POST` on `405 Method Not Allowed`. Raw exception messages and server configuration secrets are never echoed over HTTP:
+
+```json
+{
+  "type": "https://paymos.io/docs/errors/codes#webhook_signature_invalid",
+  "title": "Unauthorized",
+  "status": 401,
+  "detail": "Invalid webhook signature.",
+  "code": "webhook_signature_invalid"
+}
+```
+
+Successful webhook deliveries return `200 OK` with `Content-Type: application/json; charset=utf-8` and `{"received":true}`.
+
 ## Testing
 
 ```bash
@@ -115,6 +131,7 @@ php tests/run.php
 ## Documentation & Links
 
 - [Paymos Overview & API Documentation](https://paymos.io/docs/overview)
+- [Paymos Error Codes](https://paymos.io/docs/errors/codes)
 - [Paymos Website](https://paymos.io)
 
 ## License
