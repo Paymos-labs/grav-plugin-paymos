@@ -16,7 +16,7 @@ use RuntimeException;
  */
 final class PaymosClient
 {
-    public const PLUGIN_VERSION = '1.0.2';
+    public const PLUGIN_VERSION = '1.0.3';
 
     public const DEFAULT_BASE_URL = 'https://api.paymos.io';
 

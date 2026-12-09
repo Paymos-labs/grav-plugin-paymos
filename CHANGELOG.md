@@ -1,3 +1,10 @@
+# v1.0.3
+## 12/09/2026
+
+1. [](#bugfix)
+    * Normalized `\r`/`\n` line breaks in `renderPayButton()` fields so browser `\r\n` form submission cannot break HMAC verification
+    * Caught `JsonException` in `renderPayButton()` on malformed UTF-8 input so the page logs a warning and omits the button instead of raising an uncaught 500 error
+
 # v1.0.2
 ## 12/08/2026
 

@@ -67,26 +67,31 @@ class PaymosPlugin extends Plugin
         string $label = 'Pay with Paymos',
         array $options = []
     ): string {
-        $cleanAmount = trim($amount);
-        $currency = strtoupper(trim((string) ($options['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD'))));
-        $network = strtoupper(trim((string) ($options['network'] ?? '')));
+        $cleanAmount = self::stripLineBreaks(trim($amount));
+        $currency = strtoupper(self::stripLineBreaks(trim((string) ($options['currency'] ?? $this->config->get('plugins.paymos.default_currency', 'USD')))));
+        $network = strtoupper(self::stripLineBreaks(trim((string) ($options['network'] ?? ''))));
         if (!PaymosClient::isCryptoCurrency($currency)) {
             $network = '';
         }
-        $description = self::truncateUtf8(trim((string) ($options['description'] ?? '')), 200);
-        $orderId = self::truncateUtf8(trim((string) ($options['order_id'] ?? '')), 128);
+        $description = self::truncateUtf8(self::stripLineBreaks(trim((string) ($options['description'] ?? ''))), 200);
+        $orderId = self::truncateUtf8(self::stripLineBreaks(trim((string) ($options['order_id'] ?? ''))), 128);
         $checkoutRoute = $this->normalizeRoute((string) $this->config->get('plugins.paymos.checkout_route', '/paymos/checkout'));
 
         $apiSecret = trim((string) $this->config->get('plugins.paymos.api_secret', ''));
         $signature = '';
         if ($apiSecret !== '') {
-            $signature = CheckoutSigner::sign([
-                'amount' => $cleanAmount,
-                'currency' => $currency,
-                'order_id' => $orderId,
-                'network' => $network,
-                'description' => $description,
-            ], $apiSecret);
+            try {
+                $signature = CheckoutSigner::sign([
+                    'amount' => $cleanAmount,
+                    'currency' => $currency,
+                    'order_id' => $orderId,
+                    'network' => $network,
+                    'description' => $description,
+                ], $apiSecret);
+            } catch (\JsonException $e) {
+                $this->grav['log']->warning('Paymos pay button could not be signed due to invalid UTF-8 input: ' . $e->getMessage());
+                return '';
+            }
         } else {
             $this->grav['log']->warning('Paymos pay button rendered without api_secret configured; checkout submissions will fail closed.');
         }
@@ -356,6 +361,12 @@ class PaymosPlugin extends Plugin
     private static function scalarToString($value): string
     {
         return (is_string($value) || is_int($value) || is_float($value)) ? (string) $value : '';
+    }
+
+    private static function stripLineBreaks(string $value): string
+    {
+        $cleaned = preg_replace('/[\r\n]+/', ' ', $value);
+        return trim(is_string($cleaned) ? $cleaned : $value);
     }
 
     private static function truncateUtf8(string $value, int $maxLength): string

@@ -375,13 +375,13 @@ foreach ($captured['h'] as $hdrLine) {
     if (strStartsWith($hdrLine, 'X-Request-Timestamp: ')) {
         $hasTs = true;
     }
-    if ($hdrLine === 'User-Agent: paymos-grav/1.0.2') {
+    if ($hdrLine === 'User-Agent: paymos-grav/1.0.3') {
         $hasUa = true;
     }
 }
 assertTrue($hasAuth, 'createInvoice sends HMAC-SHA256 Authorization header');
 assertTrue($hasTs, 'createInvoice sends X-Request-Timestamp header');
-assertTrue($hasUa, 'createInvoice sends User-Agent paymos-grav/1.0.2');
+assertTrue($hasUa, 'createInvoice sends User-Agent paymos-grav/1.0.3');
 $sentJson = json_decode((string) $captured['b'], true);
 assertTrue(
     $sentJson['project_id'] === 'prj_grav_1'
@@ -1131,16 +1131,67 @@ assertTrue(
     'handleWebhookRequest verifies dual-v1 signature, dispatches onPaymosWebhookVerified, and returns HTTP 200'
 );
 
+// 10i. renderPayButton() handles invalid UTF-8 (returns '' instead of uncaught JsonException) and strips \r/\n line breaks
+[$utf8BtnPlugin, $utf8BtnGrav, $utf8BtnTwig, $utf8BtnLog] = $makeCheckoutRunner([], fn () => ['status' => 201, 'body' => '{}']);
+$utf8Rendered = $utf8BtnPlugin->renderPayButton('25.00', 'Pay', [
+    'currency' => 'USD',
+    'description' => "Broken\xC3\x28UTF8",
+    'order_id' => 'ORD-UTF8',
+]);
+assertTrue(
+    $utf8Rendered === '' && $utf8BtnTwig->lastTemplate === null && count($utf8BtnLog->messages) >= 1,
+    'renderPayButton catches JsonException on invalid UTF-8 description, logs warning, and returns empty string'
+);
+
+$nlCalls = 0;
+$nlBody = null;
+[$nlPlugin, $nlGrav, $nlTwig] = $makeCheckoutRunner([], function (string $m, string $u, array $h, ?string $b) use (&$nlCalls, &$nlBody): array {
+    $nlCalls++;
+    $nlBody = json_decode((string) $b, true);
+    return ['status' => 201, 'body' => '{"invoice_id":"inv_nl","payment_url":"https://pay.paymos.io/i/inv_nl"}'];
+});
+$nlPlugin->renderPayButton('35.00', 'Pay $35', [
+    'currency' => 'USD',
+    'description' => "Pro Plan\r\nMonthly\nBilling\rRenewal",
+    'order_id' => "ORD-NL\n01",
+]);
+assertTrue(
+    $nlTwig->lastTemplate !== null
+    && $nlTwig->lastVars['description'] === 'Pro Plan Monthly Billing Renewal'
+    && $nlTwig->lastVars['order_id'] === 'ORD-NL 01'
+    && strpos($nlTwig->lastVars['description'], "\n") === false
+    && strpos($nlTwig->lastVars['description'], "\r") === false,
+    'renderPayButton normalizes CR/LF line breaks in description and order_id before signing'
+);
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = [
+    'paymos-nonce' => Utils::$expectedNonce,
+    'amount' => $nlTwig->lastVars['amount'],
+    'currency' => $nlTwig->lastVars['currency'],
+    'order_id' => $nlTwig->lastVars['order_id'],
+    'description' => $nlTwig->lastVars['description'],
+    'paymos_sig' => $nlTwig->lastVars['paymos_sig'],
+];
+$nlPlugin->onPagesInitialized();
+assertTrue(
+    $nlCalls === 1
+    && is_array($nlGrav->redirected)
+    && ($nlGrav->redirected['url'] ?? null) === 'https://pay.paymos.io/i/inv_nl'
+    && ($nlBody['products'][0]['title'] ?? null) === 'Pro Plan Monthly Billing Renewal'
+    && ($nlBody['external_order_id'] ?? null) === 'ORD-NL 01',
+    'line-break-normalized pay button verifies and creates Paymos invoice cleanly'
+);
+
 // ---------------------------------------------------------------------------
 // 11. Verify blueprints.yaml, CHANGELOG.md, .gitattributes & Twig template
 // ---------------------------------------------------------------------------
 $bp = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../blueprints.yaml'));
 assertTrue(
     strContains($bp, 'slug: paymos')
-    && strContains($bp, 'version: 1.0.2')
+    && strContains($bp, 'version: 1.0.3')
     && strContains($bp, "grav: ['1.7', '2.0']")
     && strContains($bp, "{ name: php, version: '>=7.4.0' }"),
-    'blueprints.yaml declares version 1.0.2, Grav 1.7/2.0, and PHP >=7.4.0'
+    'blueprints.yaml declares version 1.0.3, Grav 1.7/2.0, and PHP >=7.4.0'
 );
 
 $tpl = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../templates/partials/paymos-button.html.twig'));
@@ -1156,13 +1207,14 @@ assertTrue(
 
 $cl = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../CHANGELOG.md'));
 assertTrue(
-    strContains($cl, "# v1.0.2\n## 12/08/2026")
+    strContains($cl, "# v1.0.3\n## 12/09/2026")
+    && strContains($cl, "# v1.0.2\n## 12/08/2026")
     && strContains($cl, "# v1.0.1\n## 12/07/2026")
     && strContains($cl, "# v1.0.0\n## 12/06/2026")
     && strContains($cl, '[](#bugfix)')
     && strContains($cl, '[](#improved)')
     && strContains($cl, '[](#new)'),
-    'CHANGELOG.md follows official Grav format for v1.0.2, v1.0.1, and v1.0.0'
+    'CHANGELOG.md follows official Grav format for v1.0.3, v1.0.2, v1.0.1, and v1.0.0'
 );
 
 $ga = (string) file_get_contents(__DIR__ . '/../.gitattributes');
