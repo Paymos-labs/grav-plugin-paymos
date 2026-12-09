@@ -375,13 +375,13 @@ foreach ($captured['h'] as $hdrLine) {
     if (strStartsWith($hdrLine, 'X-Request-Timestamp: ')) {
         $hasTs = true;
     }
-    if ($hdrLine === 'User-Agent: paymos-grav/1.0.3') {
+    if ($hdrLine === 'User-Agent: paymos-grav/1.0.4') {
         $hasUa = true;
     }
 }
 assertTrue($hasAuth, 'createInvoice sends HMAC-SHA256 Authorization header');
 assertTrue($hasTs, 'createInvoice sends X-Request-Timestamp header');
-assertTrue($hasUa, 'createInvoice sends User-Agent paymos-grav/1.0.3');
+assertTrue($hasUa, 'createInvoice sends User-Agent paymos-grav/1.0.4');
 $sentJson = json_decode((string) $captured['b'], true);
 assertTrue(
     $sentJson['project_id'] === 'prj_grav_1'
@@ -1188,10 +1188,10 @@ assertTrue(
 $bp = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../blueprints.yaml'));
 assertTrue(
     strContains($bp, 'slug: paymos')
-    && strContains($bp, 'version: 1.0.3')
+    && strContains($bp, 'version: 1.0.4')
     && strContains($bp, "grav: ['1.7', '2.0']")
     && strContains($bp, "{ name: php, version: '>=7.4.0' }"),
-    'blueprints.yaml declares version 1.0.3, Grav 1.7/2.0, and PHP >=7.4.0'
+    'blueprints.yaml declares version 1.0.4, Grav 1.7/2.0, and PHP >=7.4.0'
 );
 
 $tpl = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../templates/partials/paymos-button.html.twig'));
@@ -1207,7 +1207,8 @@ assertTrue(
 
 $cl = str_replace("\r\n", "\n", (string) file_get_contents(__DIR__ . '/../CHANGELOG.md'));
 assertTrue(
-    strContains($cl, "# v1.0.3\n## 12/09/2026")
+    strContains($cl, "# v1.0.4\n## 12/09/2026")
+    && strContains($cl, "# v1.0.3\n## 12/09/2026")
     && strContains($cl, "# v1.0.2\n## 12/08/2026")
     && strContains($cl, "# v1.0.1\n## 12/07/2026")
     && strContains($cl, "# v1.0.0\n## 12/06/2026")

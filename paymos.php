@@ -73,8 +73,18 @@ class PaymosPlugin extends Plugin
         if (!PaymosClient::isCryptoCurrency($currency)) {
             $network = '';
         }
-        $description = self::truncateUtf8(self::stripLineBreaks(trim((string) ($options['description'] ?? ''))), 200);
-        $orderId = self::truncateUtf8(self::stripLineBreaks(trim((string) ($options['order_id'] ?? ''))), 128);
+        $rawDescription = self::stripLineBreaks(trim((string) ($options['description'] ?? '')));
+        $rawOrderId = self::stripLineBreaks(trim((string) ($options['order_id'] ?? '')));
+
+        foreach ([$cleanAmount, $currency, $network, $rawDescription, $rawOrderId] as $signedInput) {
+            if ($signedInput !== '' && preg_match('//u', $signedInput) !== 1) {
+                $this->grav['log']->warning('Paymos pay button omitted due to invalid UTF-8 input.');
+                return '';
+            }
+        }
+
+        $description = self::truncateUtf8($rawDescription, 200);
+        $orderId = self::truncateUtf8($rawOrderId, 128);
         $checkoutRoute = $this->normalizeRoute((string) $this->config->get('plugins.paymos.checkout_route', '/paymos/checkout'));
 
         $apiSecret = trim((string) $this->config->get('plugins.paymos.api_secret', ''));

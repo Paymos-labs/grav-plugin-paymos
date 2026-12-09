@@ -1,3 +1,9 @@
+# v1.0.4
+## 12/09/2026
+
+1. [](#bugfix)
+    * Validated UTF-8 across all `renderPayButton()` signed fields before `mb_substr()` truncation so invalid UTF-8 fails closed consistently across PHP 7.4–8.4 with or without `mbstring`
+
 # v1.0.3
 ## 12/09/2026
 
