@@ -1,4 +1,10 @@
 # v1.0.5
+## [Unreleased]
+
+## [1.0.6] - 2026-12-30
+
+- fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+
 ## 12/09/2026
 
 1. [](#improved)

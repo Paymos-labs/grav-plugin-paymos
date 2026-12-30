@@ -216,8 +216,8 @@ class PaymosPlugin extends Plugin
         try {
             $invoice = $this->buildClient()->createInvoice($invoiceParams);
             $checkoutUrl = (string) ($invoice['payment_url'] ?? $invoice['paymentUrl'] ?? '');
-            if (!PaymosClient::isValidHttpsUrl($checkoutUrl)) {
-                throw new \RuntimeException('Paymos did not return a valid HTTPS payment_url.');
+            if (!PaymosClient::isAllowedPaymentUrl($checkoutUrl)) {
+                throw new \RuntimeException('Paymos did not return an allowlisted HTTPS payment_url.');
             }
 
             $this->grav->redirect($checkoutUrl, 303);
@@ -309,7 +309,7 @@ class PaymosPlugin extends Plugin
         try {
             $invoice = $this->buildClient()->createInvoice($invoiceParams);
             $checkoutUrl = (string) ($invoice['payment_url'] ?? $invoice['paymentUrl'] ?? '');
-            if (!PaymosClient::isValidHttpsUrl($checkoutUrl)) {
+            if (!PaymosClient::isAllowedPaymentUrl($checkoutUrl)) {
                 $this->sendProblem(502, 'invalid_payment_url', 'Invalid payment URL received from Paymos.');
                 return;
             }
@@ -328,6 +328,7 @@ class PaymosPlugin extends Plugin
             return;
         }
 
+        $apiKey = (string) $this->config->get('plugins.paymos.api_key', '');
         $secret = (string) $this->config->get('plugins.paymos.webhook_secret', '');
         $rawBody = $this->readRequestBody();
         $signature = isset($_SERVER['HTTP_X_WEBHOOK_SIGNATURE']) && is_string($_SERVER['HTTP_X_WEBHOOK_SIGNATURE'])
@@ -335,9 +336,25 @@ class PaymosPlugin extends Plugin
             : '';
 
         try {
-            $payload = WebhookVerifier::constructEvent($rawBody, $signature, $secret);
+            $payload = WebhookVerifier::constructEvent(
+                $rawBody,
+                $signature,
+                $secret,
+                WebhookVerifier::DEFAULT_TOLERANCE_SECONDS,
+                null,
+                $apiKey,
+                true
+            );
         } catch (\Throwable $e) {
             $this->logWarning('Paymos webhook rejected: ', $e);
+            if ($e->getCode() === WebhookVerifier::CODE_ENVIRONMENT_MISMATCH) {
+                $this->sendProblem(
+                    403,
+                    'environment_mismatch',
+                    'Webhook environment does not match configured Paymos credentials.'
+                );
+                return;
+            }
             $this->sendProblem(401, 'webhook_signature_invalid', 'Invalid webhook signature.');
             return;
         }

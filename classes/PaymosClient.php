@@ -20,6 +20,11 @@ final class PaymosClient
 
     public const DEFAULT_BASE_URL = 'https://api.paymos.io';
 
+    public const ALLOWED_CHECKOUT_HOSTS = [
+        'checkout.paymos.io',
+        'pay.paymos.io',
+    ];
+
     public const SUPPORTED_NETWORKS = [
         'TRC20', 'ERC20', 'BEP20', 'POLYGON', 'ARBITRUM',
         'OPTIMISM', 'BASE', 'TON', 'AVAX', 'SOL', 'NEAR', 'SUI', 'PLASMA',
@@ -258,8 +263,41 @@ final class PaymosClient
     }
 
     /**
-     * Validate a base URL override: strictly HTTPS, valid public FQDN, no query/fragment,
-     * rejecting cleartext http://, raw IP literals, localhost, and internal hostnames (SSRF guard).
+     * Validate that a hosted checkout payment_url uses strictly https://, targets an
+     * allowlisted Paymos checkout host (checkout.paymos.io or pay.paymos.io), has no
+     * userinfo, no non-443 port, no backslashes, and no control characters or whitespace.
+     */
+    public static function isAllowedPaymentUrl(string $url): bool
+    {
+        if (!self::isValidHttpsUrl($url) || strpos($url, '\\') !== false) {
+            return false;
+        }
+
+        if (preg_match('/\Ahttps:\/\/([A-Za-z0-9.-]+)(?::(443))?(?:\/|\?|#|\z)/i', $url, $matches) !== 1) {
+            return false;
+        }
+
+        $parsed = parse_url($url);
+        if (!is_array($parsed) || isset($parsed['user']) || isset($parsed['pass'])) {
+            return false;
+        }
+        if (isset($parsed['port']) && (int) $parsed['port'] !== 443) {
+            return false;
+        }
+
+        $host = strtolower($matches[1]);
+        $parsedHost = strtolower((string) ($parsed['host'] ?? ''));
+        if ($host !== $parsedHost) {
+            return false;
+        }
+
+        return in_array($host, self::ALLOWED_CHECKOUT_HOSTS, true);
+    }
+
+    /**
+     * Validate a base URL override: strictly HTTPS, valid public FQDN, root origin only,
+     * no query/fragment/userinfo/percent-encoding, rejecting cleartext http://, raw IP
+     * literals, localhost, and internal hostnames (SSRF guard).
      */
     public static function validateBaseUrl(string $url): string
     {
@@ -267,14 +305,25 @@ final class PaymosClient
             throw new RuntimeException('Paymos base_url must not contain control characters.');
         }
 
-        $trimmed = rtrim(trim($url), '/');
-        if (!self::isValidHttpsUrl($trimmed)) {
+        $rawTrimmed = trim($url);
+        if (strpos($rawTrimmed, '%') !== false) {
+            throw new RuntimeException('Paymos base_url must not contain percent-encoded characters.');
+        }
+        if (strpos($rawTrimmed, '\\') !== false) {
+            throw new RuntimeException('Paymos base_url must not contain backslashes.');
+        }
+        if (!self::isValidHttpsUrl($rawTrimmed)) {
             throw new RuntimeException('Paymos base_url must be a valid https:// URL.');
         }
 
-        $parsed = parse_url($trimmed);
+        $parsed = parse_url($rawTrimmed);
         if (!is_array($parsed) || isset($parsed['query']) || isset($parsed['fragment'])) {
             throw new RuntimeException('Paymos base_url must not contain a query string or fragment.');
+        }
+
+        $rawPath = (string) ($parsed['path'] ?? '');
+        if ($rawPath !== '' && $rawPath !== '/') {
+            throw new RuntimeException('Paymos base_url must not contain a path prefix or redundant trailing slashes.');
         }
 
         $host = strtolower(rtrim((string) ($parsed['host'] ?? ''), '.'));
@@ -302,7 +351,7 @@ final class PaymosClient
             throw new RuntimeException('Paymos base_url cannot target local or internal hosts.');
         }
 
-        return $trimmed;
+        return $rawPath === '/' ? substr($rawTrimmed, 0, -1) : $rawTrimmed;
     }
 
     /**

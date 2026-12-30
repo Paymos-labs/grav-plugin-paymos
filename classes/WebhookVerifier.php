@@ -13,9 +13,78 @@ use RuntimeException;
 final class WebhookVerifier
 {
     public const DEFAULT_TOLERANCE_SECONDS = 300;
+    public const CODE_INVALID_PAYLOAD = 400;
+    public const CODE_INVALID_SIGNATURE = 401;
+    public const CODE_ENVIRONMENT_MISMATCH = 403;
+
+    public static function resolveApiKeyIsTest(string $apiKey): ?bool
+    {
+        $clean = trim($apiKey);
+        if (strpos($clean, 'pk_live_') === 0 || strpos($clean, 'rk_live_') === 0) {
+            return false;
+        }
+        if (strpos($clean, 'pk_test_') === 0 || strpos($clean, 'rk_test_') === 0) {
+            return true;
+        }
+
+        return null;
+    }
+
+    public static function resolveSecretIsTest(string $secret): ?bool
+    {
+        $clean = trim($secret);
+        if (strpos($clean, 'whsec_live_') === 0) {
+            return false;
+        }
+        if (strpos($clean, 'whsec_test_') === 0) {
+            return true;
+        }
+
+        return null;
+    }
+
+    /**
+     * Enforce environment parity across configured api_key, matched webhook_secret prefix,
+     * and strict boolean data.is_test in the decoded payload.
+     *
+     * @param array<string, mixed> $payload
+     * @throws RuntimeException with code CODE_ENVIRONMENT_MISMATCH (403)
+     */
+    public static function assertEnvironmentParity(array $payload, string $secret, string $apiKey = ''): void
+    {
+        $apiKeyIsTest = self::resolveApiKeyIsTest($apiKey);
+        $secretIsTest = self::resolveSecretIsTest($secret);
+
+        if ($apiKeyIsTest !== null && $secretIsTest !== null && $apiKeyIsTest !== $secretIsTest) {
+            throw new RuntimeException(
+                'Paymos webhook environment mismatch (environment_mismatch): webhook secret prefix conflicts with api_key.',
+                self::CODE_ENVIRONMENT_MISMATCH
+            );
+        }
+
+        $expectedIsTest = $apiKeyIsTest !== null ? $apiKeyIsTest : $secretIsTest;
+        if ($expectedIsTest === null) {
+            return;
+        }
+
+        $data = $payload['data'] ?? null;
+        if (
+            !is_array($data)
+            || !array_key_exists('is_test', $data)
+            || !is_bool($data['is_test'])
+            || $data['is_test'] !== $expectedIsTest
+        ) {
+            throw new RuntimeException(
+                'Paymos webhook environment mismatch (environment_mismatch): payload data.is_test does not match configured environment.',
+                self::CODE_ENVIRONMENT_MISMATCH
+            );
+        }
+    }
 
     /**
      * Verify signature and return decoded webhook event array.
+     * When $apiKey is provided or $enforceEnvironment is true, also enforces strict boolean
+     * data.is_test and api_key/whsec_* environment parity (throwing code 403 on mismatch).
      *
      * @return array<string, mixed>
      */
@@ -24,15 +93,21 @@ final class WebhookVerifier
         string $signatureHeader,
         string $secret,
         int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
-        ?int $now = null
+        ?int $now = null,
+        ?string $apiKey = null,
+        bool $enforceEnvironment = false
     ): array {
         if (!self::verify($rawBody, $signatureHeader, $secret, $toleranceSeconds, $now)) {
-            throw new RuntimeException('Invalid Paymos webhook signature.');
+            throw new RuntimeException('Invalid Paymos webhook signature.', self::CODE_INVALID_SIGNATURE);
         }
 
         $decoded = json_decode($rawBody, true);
-        if (!is_array($decoded)) {
-            throw new RuntimeException('Invalid Paymos webhook JSON payload.');
+        if (!is_array($decoded) || ($decoded !== [] && array_keys($decoded) === range(0, count($decoded) - 1))) {
+            throw new RuntimeException('Invalid Paymos webhook JSON payload.', self::CODE_INVALID_PAYLOAD);
+        }
+
+        if ($enforceEnvironment || ($apiKey !== null && trim($apiKey) !== '')) {
+            self::assertEnvironmentParity($decoded, $secret, $apiKey ?? '');
         }
 
         return $decoded;
